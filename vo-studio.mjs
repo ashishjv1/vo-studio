@@ -29,12 +29,32 @@ const arg = (name, dflt) => {
   const i = process.argv.indexOf(name);
   return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : dflt;
 };
-const SCRIPT_FILE = path.resolve(WORK, arg('--script', 'script.json'));
 const PORT = Number(arg('--port', 4321));
-const TAKES_DIR = path.join(WORK, 'takes');
-const OUT_DIR = path.join(WORK, 'out');
-const TMP_DIR = path.join(WORK, '.vo-tmp');
 const CFG = path.join(WORK, '.vo-studio.json');
+const TMP_DIR = path.join(WORK, '.vo-tmp');
+const PROJECTS_DIR = path.join(WORK, 'projects');
+const slugProject = (s) => String(s).replace(/[^\w\- ]/g, '').trim() || 'project';
+
+// each project is a folder under projects/ with its own script + takes + out.
+// these are reassigned by loadProject() when the active project changes.
+let PROJECT = 'default';
+let ROOT, SCRIPT_FILE, TAKES_DIR, OUT_DIR, SEL_FILE;
+const setProjectPaths = (name) => {
+  PROJECT = name;
+  ROOT = path.join(PROJECTS_DIR, name);
+  SCRIPT_FILE = path.join(ROOT, 'script.json');
+  TAKES_DIR = path.join(ROOT, 'takes');
+  OUT_DIR = path.join(ROOT, 'out');
+  SEL_FILE = path.join(TAKES_DIR, '.selected.json');
+};
+const listProjects = () => {
+  if (!fs.existsSync(PROJECTS_DIR)) return [];
+  return fs
+    .readdirSync(PROJECTS_DIR, {withFileTypes: true})
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+};
 
 // DeepFilterNet binary: --df flag, next to this script, ./tools, or PATH
 const findDF = () => {
@@ -171,20 +191,11 @@ const parseScriptText = (text) => {
   return flat;
 };
 
-loadScriptFile();
-
 // ---- take versions ----
 // every recording of a line is kept: raw_tK.wav straight off the mic,
 // clean_tK.wav after processing. The selected take is copied to the
 // canonical NN.wav that finalize uses. Nothing is ever overwritten.
-const SEL_FILE = path.join(TAKES_DIR, '.selected.json');
-const selected = (() => {
-  try {
-    return JSON.parse(fs.readFileSync(SEL_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-})();
+let selected = {};
 const selKey = (L) => `${L.part}/${L.nn}`;
 const saveSel = () => {
   fs.mkdirSync(TAKES_DIR, {recursive: true});
@@ -214,7 +225,39 @@ const migrateLegacy = () => {
     }
   }
 };
-migrateLegacy();
+
+// pre-projects layouts kept script/takes/out in the app root — move them into
+// projects/default the first time so nothing is lost when projects arrive
+const migrateOldLayout = () => {
+  if (fs.existsSync(PROJECTS_DIR)) return;
+  const hadOld = ['script.json', 'takes', 'out'].some((n) => fs.existsSync(path.join(WORK, n)));
+  const dest = path.join(PROJECTS_DIR, 'default');
+  fs.mkdirSync(dest, {recursive: true});
+  if (hadOld) {
+    for (const n of ['script.json', 'takes', 'out']) {
+      const src = path.join(WORK, n);
+      if (fs.existsSync(src)) fs.renameSync(src, path.join(dest, n));
+    }
+  }
+};
+
+// switch the whole app to a project: repoint paths and reload its state
+const loadProject = (name) => {
+  setProjectPaths(name);
+  fs.mkdirSync(TAKES_DIR, {recursive: true});
+  lines = [];
+  loadScriptFile();
+  try {
+    selected = JSON.parse(fs.readFileSync(SEL_FILE, 'utf8'));
+  } catch {
+    selected = {};
+  }
+  status.clear();
+  doneInfo.clear();
+  latestJob.clear();
+  durCache.clear();
+  migrateLegacy();
+};
 
 // ---- helpers ----
 const run = (cmd, args) =>
@@ -261,7 +304,13 @@ const loadCfg = () => {
 const cfg = loadCfg();
 let device = cfg.device ?? null;
 let settings = {...DEFAULTS, ...(cfg.settings ?? {})};
-const saveCfg = () => fs.writeFileSync(CFG, JSON.stringify({device, settings}, null, 2));
+// preserve any other keys (activeProject) written elsewhere
+const saveCfg = () => {
+  const c = loadCfg();
+  c.device = device;
+  c.settings = settings;
+  fs.writeFileSync(CFG, JSON.stringify(c, null, 2));
+};
 let recIdx = null;
 let recProc = null;
 let recStart = 0;
@@ -410,6 +459,8 @@ const server = http.createServer((req, res) => {
       mics: device ? undefined : listMics(),
       df: Boolean(DF_EXE),
       settings,
+      project: PROJECT,
+      projects: listProjects(),
       recording: recIdx,
       recSec: recIdx != null ? (Date.now() - recStart) / 1000 : 0,
       pending: pendingJobs,
@@ -563,6 +614,50 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (p === '/api/project' && req.method === 'POST') {
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {name, create} = JSON.parse(body);
+      const clean = slugProject(name);
+      const exists = listProjects().includes(clean);
+      if (!exists && !create) return json(res, {error: 'no such project'}, 400);
+      loadProject(clean);
+      const c = loadCfg();
+      c.activeProject = clean;
+      fs.writeFileSync(CFG, JSON.stringify(c, null, 2));
+      json(res, {ok: true, project: clean});
+    });
+    return;
+  }
+
+  if (p === '/api/delline' && req.method === 'POST') {
+    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {idx} = JSON.parse(body);
+      const L = lines[idx];
+      if (!L) return json(res, {error: 'no such entry'}, 400);
+      if (recIdx === idx) return json(res, {error: 'stop the recording first'}, 409);
+      const key = selKey(L);
+      // drop the entry and everything it recorded
+      fs.rmSync(L.dir, {recursive: true, force: true});
+      fs.rmSync(L.clean, {force: true});
+      delete selected[key];
+      saveSel();
+      status.delete(key);
+      doneInfo.delete(key);
+      latestJob.delete(key);
+      const flat = toFlat(lines.filter((x) => x !== L));
+      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+      lines = buildLines(flat);
+      json(res, {ok: true, count: lines.length});
+    });
+    return;
+  }
+
   if (p === '/api/select' && req.method === 'POST') {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -707,6 +802,10 @@ const HTML = /* html */ `<!doctype html>
           background:rgba(255,255,255,0.012); }
   #sidehead { padding:22px 20px 16px; border-bottom:1px solid var(--line); }
   #sidehead h1 { font-size:13px; letter-spacing:0.3em; color:var(--dim); font-weight:700; margin:0 0 14px; }
+  #projbar { display:flex; gap:8px; margin-bottom:14px; }
+  #projsel { flex:1; height:34px; padding:0 10px; border-radius:9px; font-size:12.5px; color:var(--bone); outline:none;
+             background:rgba(232,226,212,0.04); border:1px solid rgba(232,226,212,0.15); cursor:pointer; }
+  #projbar .btn.icon { height:34px; width:34px; }
   #progress { height:4px; border-radius:2px; background:rgba(232,226,212,0.08); overflow:hidden; }
   #progfill { height:100%; width:0; border-radius:2px; background:var(--teal); transition:width .3s; }
   #progtext { margin-top:8px; font-size:11.5px; color:var(--faint); font-variant-numeric:tabular-nums; }
@@ -722,6 +821,9 @@ const HTML = /* html */ `<!doctype html>
   .ln .t { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .ln .tick { flex:none; font-size:11px; color:var(--teal); width:14px; text-align:right; }
   .ln .tick.miss { color:rgba(232,226,212,0.14); }
+  .ln .del { flex:none; font-size:15px; color:var(--faint); opacity:0; transition:opacity .12s, color .12s; }
+  .ln:hover .del { opacity:1; }
+  .ln .del:hover { color:var(--coral); }
   .ln .cnt { flex:none; font-size:10px; color:var(--yellow); border:1px solid rgba(255,210,0,0.35); border-radius:8px;
              padding:0 5px; font-variant-numeric:tabular-nums; }
 
@@ -756,8 +858,10 @@ const HTML = /* html */ `<!doctype html>
   #hint { position:absolute; bottom:20px; right:40px; font-size:11.5px; color:var(--faint); }
   #hint kbd { background:rgba(232,226,212,0.08); border:1px solid rgba(232,226,212,0.15); border-radius:5px; padding:2px 6px; font-family:inherit; font-size:10.5px; }
 
-  #micpick, #importer, #settings { position:fixed; inset:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
+  #micpick, #importer, #settings { position:fixed; top:0; right:0; bottom:0; left:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
     display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
+  /* the importer leaves the sidebar visible so you can switch projects */
+  #importer { left:380px; }
   #micpick { z-index:10; } #importer { z-index:9; } #settings { z-index:11; }
   #micpick h2, #importer h2, #settings h2 { letter-spacing:0.28em; color:var(--dim); font-size:14px; margin:0 0 6px; font-weight:700; }
   #settings .panel { width:480px; display:flex; flex-direction:column; gap:16px; }
@@ -816,6 +920,10 @@ const HTML = /* html */ `<!doctype html>
   <div id="side">
     <div id="sidehead">
       <h1>VO STUDIO</h1>
+      <div id="projbar">
+        <select id="projsel" title="switch project"></select>
+        <button class="btn icon" id="projnew" title="new project">+</button>
+      </div>
       <div id="progress"><div id="progfill"></div></div>
       <div id="progtext"></div>
     </div>
@@ -859,11 +967,33 @@ function setImporter(show, dismissible) {
 
 async function tick() {
   S = await api('/api/state');
-  if (!S.lines.length) { setImporter(true, false); return; }
+  renderProjects();
+  if (!S.lines.length) { renderList(); setImporter(true, false); return; }
   if (!importOpen) setImporter(false, true);
   if (!S.device) { if ($('micpick').style.display !== 'flex') showMics(); return; }
   if (!curInit) { const f = S.lines.findIndex(l => !l.has); cur = f === -1 ? 0 : f; curInit = true; }
+  if (cur >= S.lines.length) cur = S.lines.length - 1;
   render();
+}
+
+function renderProjects() {
+  const sel = $('projsel');
+  const opts = (S.projects || []).map(p => '<option' + (p === S.project ? ' selected' : '') + '>' + esc(p) + '</option>').join('');
+  if (sel.dataset.sig !== opts) { sel.innerHTML = opts; sel.dataset.sig = opts; }
+}
+
+function renderList() {
+  let html = '', lastPart = '';
+  (S.lines || []).forEach((l, i) => {
+    if (l.part !== lastPart) { html += '<div class="part">' + esc(l.part) + '</div>'; lastPart = l.part; }
+    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
+      '<span class="num">' + (i + 1) + '</span>' +
+      '<span class="t">' + esc(l.text) + '</span>' +
+      ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
+      '<span class="del" onclick="delLine(event,' + i + ')" title="delete this entry">×</span>' +
+      '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
+  });
+  $('list').innerHTML = html;
 }
 
 async function doImport(text) {
@@ -936,16 +1066,7 @@ function render() {
   const fp = cur + '|' + (L.sel ?? '') + '|' + (L.takes || []).map(t => t.k + (t.clean ? 'c' : '')).join(',');
   if (fp !== lastFP) { lastFP = fp; loadAudio(); }
   $('bg').textContent = [S.pending ? S.pending + ' take(s) cleaning in background' : '', S.finalMsg || ''].filter(Boolean).join('   |   ');
-  let html = '', lastPart = '';
-  S.lines.forEach((l, i) => {
-    if (l.part !== lastPart) { html += '<div class="part">' + l.part + '</div>'; lastPart = l.part; }
-    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
-      '<span class="num">' + (i + 1) + '</span>' +
-      '<span class="t">' + esc(l.text) + '</span>' +
-      ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
-      '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
-  });
-  $('list').innerHTML = html;
+  renderList();
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -961,6 +1082,18 @@ window.renameLine = async (e, i) => {
   if (!t || t === cur0.text) return;
   const r = await api('/api/rename', {method:'POST', body: JSON.stringify({idx: i, text: t})});
   if (r.error) { alert(r.error); return; }
+  tick();
+};
+
+window.delLine = async (e, i) => {
+  e.stopPropagation();
+  const L = S.lines[i];
+  const rec = (L.takes || []).length;
+  if (!confirm('Delete "' + L.text + '"' + (rec ? ' and its ' + rec + ' recording(s)' : '') + '? This cannot be undone.')) return;
+  const r = await api('/api/delline', {method:'POST', body: JSON.stringify({idx: i})});
+  if (r.error) { alert(r.error); return; }
+  if (cur >= r.count) cur = Math.max(0, r.count - 1);
+  lastFP = '';
   tick();
 };
 
@@ -1061,6 +1194,17 @@ document.addEventListener('drop', (e) => {
   const f = e.dataTransfer.files[0];
   if (f) f.text().then(doImport);
 });
+async function switchProject(name, create) {
+  const r = await api('/api/project', {method:'POST', body: JSON.stringify({name, create: !!create})});
+  if (r.error) { alert(r.error); tick(); return; }
+  cur = 0; curInit = false; lastFP = ''; importOpen = false;
+  tick();
+}
+$('projsel').onchange = (e) => switchProject(e.target.value, false);
+$('projnew').onclick = () => {
+  const name = prompt('New project name');
+  if (name && name.trim()) switchProject(name.trim(), true);
+};
 $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
@@ -1122,6 +1266,12 @@ const main = async () => {
     console.log('setup complete, DeepFilterNet is in place');
     return;
   }
+  // choose the active project: --project wins, else the last used, else default
+  migrateOldLayout();
+  const forced = arg('--project', null);
+  const active = forced ? slugProject(forced) : loadCfg().activeProject ?? (listProjects()[0] || 'default');
+  loadProject(active);
+  console.log(`project: ${active}`);
   boot(PORT, 20);
 };
 main();
