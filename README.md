@@ -29,6 +29,8 @@ Per take, in order:
 
 Finalize then applies the measured uniform gain with a true-peak limiter.
 
+All of this is tunable from the settings panel in the app: how much noise to remove (DeepFilterNet's attenuation limit, so you can keep some natural room instead of full suppression), an optional post-filter for the gaps between words, de-esser strength, presence EQ, compression on or off, and the loudness target. Because raw takes are never modified, changing settings comes with a re-clean button that reprocesses everything you've already recorded.
+
 If the DeepFilterNet binary isn't found the app falls back to ffmpeg's afftdn filter so everything still works, but DeepFilterNet is noticeably better and worth the download.
 
 ## Setup

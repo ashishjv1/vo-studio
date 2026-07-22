@@ -52,18 +52,27 @@ const findDF = () => {
 };
 const DF_EXE = findDF();
 
+// processing settings, adjustable from the UI and persisted in .vo-studio.json.
+// noise maps to deep-filter --atten-lim-db: 100 removes as much as the model
+// can, lower values mix the original room back in, 0 skips denoising.
+const DEFAULTS = {noise: 100, postfilter: false, deess: 0.32, presence: 2.5, compress: true, lufs: -16};
+
 // finishing chain applied after denoise, ends with head/tail silence trim
-const FINISH =
-  'highpass=f=70,' +
-  'deesser=i=0.32,' +
-  'equalizer=f=300:t=q:w=1.5:g=-2,' +
-  'equalizer=f=4200:t=q:w=1.2:g=2.5,' +
-  'treble=g=1.5:f=9000,' +
-  'acompressor=threshold=-20dB:ratio=3:attack=5:release=250,' +
-  'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.15,' +
-  'areverse,' +
-  'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.25,' +
-  'areverse';
+const buildFinish = (s) =>
+  [
+    'highpass=f=70',
+    s.deess > 0 ? `deesser=i=${s.deess}` : null,
+    'equalizer=f=300:t=q:w=1.5:g=-2',
+    s.presence > 0 ? `equalizer=f=4200:t=q:w=1.2:g=${s.presence}` : null,
+    'treble=g=1.5:f=9000',
+    s.compress ? 'acompressor=threshold=-20dB:ratio=3:attack=5:release=250' : null,
+    'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.15',
+    'areverse',
+    'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.25',
+    'areverse',
+  ]
+    .filter(Boolean)
+    .join(',');
 // used only when DeepFilterNet is not installed
 const FALLBACK_DENOISE = 'afftdn=nr=12:nf=-40,';
 
@@ -165,17 +174,19 @@ const listMics = () => {
   return mics;
 };
 
-const loadDevice = () => {
+const loadCfg = () => {
   try {
-    return JSON.parse(fs.readFileSync(CFG, 'utf8')).device ?? null;
+    return JSON.parse(fs.readFileSync(CFG, 'utf8'));
   } catch {
-    return null;
+    return {};
   }
 };
-const saveDevice = (device) => fs.writeFileSync(CFG, JSON.stringify({device}, null, 2));
 
 // ---- state ----
-let device = loadDevice();
+const cfg = loadCfg();
+let device = cfg.device ?? null;
+let settings = {...DEFAULTS, ...(cfg.settings ?? {})};
+const saveCfg = () => fs.writeFileSync(CFG, JSON.stringify({device, settings}, null, 2));
 let recIdx = null;
 let recProc = null;
 let recStart = 0;
@@ -201,9 +212,15 @@ const queueClean = (idx) => {
       fs.mkdirSync(job, {recursive: true});
       const take = path.join(job, 'take.wav');
       await run('ffmpeg', ['-hide_banner', '-y', '-i', L.raw, '-ar', '48000', '-ac', '1', take]);
-      if (DF_EXE) await run(DF_EXE, ['-o', job, take]); // overwrites take.wav in place
+      const useDF = DF_EXE && settings.noise > 0;
+      if (useDF) {
+        const dfArgs = ['-o', job, '-a', String(settings.noise)];
+        if (settings.postfilter) dfArgs.push('--pf');
+        await run(DF_EXE, [...dfArgs, take]); // overwrites take.wav in place
+      }
       const clean = path.join(job, 'clean.wav');
-      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', (DF_EXE ? '' : FALLBACK_DENOISE) + FINISH, clean]);
+      const denoise = !useDF && settings.noise > 0 ? FALLBACK_DENOISE : '';
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', denoise + buildFinish(settings), clean]);
       if (latestJob.get(idx) === id) {
         fs.copyFileSync(clean, L.clean);
         const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
@@ -265,7 +282,7 @@ const finalize = async () => {
   );
   const m = (res.stderr ?? '').match(/"input_i"\s*:\s*"(-?[\d.]+)"/);
   if (!m) throw new Error('could not measure loudness');
-  const gainDb = -16 - Number(m[1]);
+  const gainDb = settings.lufs - Number(m[1]);
   fs.rmSync(OUT_DIR, {recursive: true, force: true});
   fs.mkdirSync(OUT_DIR, {recursive: true});
   const manifest = [];
@@ -308,6 +325,7 @@ const server = http.createServer((req, res) => {
       device,
       mics: device ? undefined : listMics(),
       df: Boolean(DF_EXE),
+      settings,
       recording: recIdx,
       recSec: recIdx != null ? (Date.now() - recStart) / 1000 : 0,
       pending: pendingJobs,
@@ -352,6 +370,38 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (p === '/api/settings' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const s = JSON.parse(body).settings ?? {};
+      const num = (v, lo, hi, dflt) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : dflt);
+      settings = {
+        noise: num(s.noise, 0, 100, DEFAULTS.noise),
+        postfilter: Boolean(s.postfilter),
+        deess: num(s.deess, 0, 0.6, DEFAULTS.deess),
+        presence: num(s.presence, 0, 5, DEFAULTS.presence),
+        compress: Boolean(s.compress),
+        lufs: num(s.lufs, -20, -13, DEFAULTS.lufs),
+      };
+      saveCfg();
+      json(res, {ok: true, settings});
+    });
+    return;
+  }
+
+  if (p === '/api/reclean' && req.method === 'POST') {
+    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    let queued = 0;
+    lines.forEach((l, i) => {
+      if (fs.existsSync(l.raw)) {
+        queueClean(i);
+        queued++;
+      }
+    });
+    return json(res, {ok: true, queued});
+  }
+
   if (p === '/api/addline' && req.method === 'POST') {
     if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
     const part = 'Takes';
@@ -368,7 +418,7 @@ const server = http.createServer((req, res) => {
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       device = JSON.parse(body).device;
-      saveDevice(device);
+      saveCfg();
       json(res, {ok: true});
     });
     return;
@@ -485,10 +535,18 @@ const HTML = /* html */ `<!doctype html>
   #hint { position:absolute; bottom:20px; right:40px; font-size:11.5px; color:var(--faint); }
   #hint kbd { background:rgba(232,226,212,0.08); border:1px solid rgba(232,226,212,0.15); border-radius:5px; padding:2px 6px; font-family:inherit; font-size:10.5px; }
 
-  #micpick, #importer { position:fixed; inset:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
+  #micpick, #importer, #settings { position:fixed; inset:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
     display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
-  #micpick { z-index:10; } #importer { z-index:9; }
-  #micpick h2, #importer h2 { letter-spacing:0.28em; color:var(--dim); font-size:14px; margin:0 0 6px; font-weight:700; }
+  #micpick { z-index:10; } #importer { z-index:9; } #settings { z-index:11; }
+  #micpick h2, #importer h2, #settings h2 { letter-spacing:0.28em; color:var(--dim); font-size:14px; margin:0 0 6px; font-weight:700; }
+  #settings .panel { width:480px; display:flex; flex-direction:column; gap:16px; }
+  #settings .field label { display:flex; justify-content:space-between; font-size:12.5px; color:var(--dim); margin-bottom:7px; }
+  #settings .field label span { color:var(--bone); font-variant-numeric:tabular-nums; }
+  #settings .field input[type=range] { width:100%; accent-color:var(--teal); margin:0; }
+  #settings .field.check label { justify-content:flex-start; gap:10px; align-items:center; margin:0; color:var(--bone); cursor:pointer; }
+  #settings .field.check input { accent-color:var(--teal); width:15px; height:15px; }
+  #settings .row { display:flex; gap:12px; }
+  #settings .note { font-size:12.5px; color:var(--faint); max-width:480px; text-align:center; line-height:1.8; }
   #micpick .btn { min-width:420px; }
   #importer textarea { width:720px; height:300px; background:rgba(232,226,212,0.04); border:1px solid rgba(232,226,212,0.18);
     border-radius:14px; color:var(--bone); padding:18px; font-size:13.5px; font-family:Consolas,monospace; outline:none; resize:none;
@@ -500,6 +558,24 @@ const HTML = /* html */ `<!doctype html>
 </head>
 <body>
 <div id="micpick"><h2 style="letter-spacing:.2em;color:var(--dim)">SELECT MICROPHONE</h2></div>
+<div id="settings">
+  <h2>PROCESSING</h2>
+  <div class="panel">
+    <div class="field"><label>Noise removal <span id="v_noise"></span></label><input type="range" id="s_noise" min="0" max="100" step="1"></div>
+    <div class="field check"><label><input type="checkbox" id="s_pf"> post-filter, extra suppression between words</label></div>
+    <div class="field"><label>De-esser <span id="v_deess"></span></label><input type="range" id="s_deess" min="0" max="0.6" step="0.02"></div>
+    <div class="field"><label>Presence EQ <span id="v_presence"></span></label><input type="range" id="s_presence" min="0" max="5" step="0.5"></div>
+    <div class="field check"><label><input type="checkbox" id="s_comp"> compression 3:1</label></div>
+    <div class="field"><label>Loudness target <span id="v_lufs"></span></label><input type="range" id="s_lufs" min="-20" max="-13" step="1"></div>
+  </div>
+  <div class="row">
+    <button class="btn teal" id="ssave">save</button>
+    <button class="btn" id="sreclean">save + re-clean all takes</button>
+    <button class="btn" id="sclose">close</button>
+  </div>
+  <div class="note">Raw takes are never modified, so you can change these and re-clean at any point.
+    Noise removal 100 removes as much as the model can; lower values keep some natural room; 0 turns denoising off.</div>
+</div>
 <div id="importer">
   <h2>LOAD YOUR SCRIPT</h2>
   <div class="note">Paste your voiceover script below, or drop a .txt or .md file anywhere on this window.
@@ -538,6 +614,7 @@ const HTML = /* html */ `<!doctype html>
       <button class="btn icon" id="next" title="next line">→</button>
       <button class="btn" id="addline">+ take</button>
       <button class="btn" id="importopen">import</button>
+      <button class="btn" id="settingsbtn">settings</button>
       <button class="btn gold" id="finalize">FINALIZE</button>
     </div>
     <div id="bg"></div>
@@ -638,6 +715,42 @@ async function toggleRec() {
   tick();
 }
 
+function updSettingsLabels() {
+  $('v_noise').textContent = $('s_noise').value + ' dB';
+  $('v_deess').textContent = $('s_deess').value;
+  $('v_presence').textContent = '+' + $('s_presence').value + ' dB';
+  $('v_lufs').textContent = $('s_lufs').value + ' LUFS';
+}
+['s_noise','s_deess','s_presence','s_lufs'].forEach(id => { $(id).oninput = updSettingsLabels; });
+
+function openSettings() {
+  if (!S || !S.settings) return;
+  const st = S.settings;
+  $('s_noise').value = st.noise; $('s_pf').checked = st.postfilter; $('s_deess').value = st.deess;
+  $('s_presence').value = st.presence; $('s_comp').checked = st.compress; $('s_lufs').value = st.lufs;
+  updSettingsLabels();
+  $('settings').style.display = 'flex';
+}
+
+async function saveSettings(reclean) {
+  const settings = {
+    noise: +$('s_noise').value, postfilter: $('s_pf').checked, deess: +$('s_deess').value,
+    presence: +$('s_presence').value, compress: $('s_comp').checked, lufs: +$('s_lufs').value,
+  };
+  const r = await api('/api/settings', {method:'POST', body: JSON.stringify({settings})});
+  if (r.error) { alert(r.error); return; }
+  if (reclean) {
+    const q = await api('/api/reclean', {method:'POST'});
+    if (q.error) alert(q.error);
+  }
+  $('settings').style.display = 'none';
+  tick();
+}
+
+$('settingsbtn').onclick = openSettings;
+$('ssave').onclick = () => saveSettings(false);
+$('sreclean').onclick = () => saveSettings(true);
+$('sclose').onclick = () => { $('settings').style.display = 'none'; };
 $('importbtn').onclick = () => doImport($('scripttext').value);
 $('skipbtn').onclick = addTake;
 $('addline').onclick = addTake;
@@ -660,7 +773,8 @@ $('finalize').onclick = async () => {
   if (r.error) alert(r.error);
 };
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'TEXTAREA' || !S || !S.lines.length) return;
+  if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || !S || !S.lines.length) return;
+  if ($('settings').style.display === 'flex') return;
   if (e.code === 'Space') { e.preventDefault(); toggleRec(); }
   if (e.code === 'ArrowRight') $('next').click();
   if (e.code === 'ArrowLeft') $('prev').click();
