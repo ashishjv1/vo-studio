@@ -106,14 +106,17 @@ const buildLines = (flat) => {
   return flat.map((l) => {
     const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
     counters[part] = (counters[part] ?? 0) + 1;
-    // auto lines (scene recordings) carry their number in the name so their
-    // folders stay stable when earlier entries are deleted
-    const m = l.auto ? String(l.text).match(/_take(\d+)$/) : null;
-    const nn = String(m ? +m[1] : counters[part]).padStart(2, '0');
+    // auto lines (scene recordings) keep a stable number that owns the folder,
+    // separate from the display label, so renaming never moves files. Older
+    // saves stored the number only in the "scene1_takeN" text — fall back to it.
+    const parsed = l.auto ? String(l.text).match(/_take(\d+)$/)?.[1] : null;
+    const num = l.n ?? (parsed ? +parsed : counters[part]);
+    const nn = String(num).padStart(2, '0');
     return {
       text: l.text,
       part,
       nn,
+      n: num,
       auto: Boolean(l.auto),
       raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`), // pre-versioning layout, migrated on boot
       clean: path.join(TAKES_DIR, part, `${nn}.wav`), // the selected take, used by finalize
@@ -121,6 +124,10 @@ const buildLines = (flat) => {
     };
   });
 };
+
+// serialize the live lines back to script.json form, preserving the stable
+// take number and label for scene recordings
+const toFlat = (ls) => ls.map((l) => (l.auto ? {part: l.part, text: l.text, n: l.n, auto: true} : {part: l.part, text: l.text}));
 
 const loadScriptFile = () => {
   if (!fs.existsSync(SCRIPT_FILE)) return;
@@ -495,6 +502,22 @@ const server = http.createServer((req, res) => {
     return json(res, {ok: true, queued});
   }
 
+  if (p === '/api/rename' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {idx, text} = JSON.parse(body);
+      const L = lines[idx];
+      if (!L) return json(res, {error: 'no such entry'}, 400);
+      const name = String(text ?? '').trim();
+      if (!name) return json(res, {error: 'name cannot be empty'}, 400);
+      L.text = name; // label only — the folder stays keyed by L.n
+      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(toFlat(lines), null, 2));
+      json(res, {ok: true});
+    });
+    return;
+  }
+
   if (p === '/api/deltake' && req.method === 'POST') {
     if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
     let body = '';
@@ -529,7 +552,7 @@ const server = http.createServer((req, res) => {
         doneInfo.delete(key);
         // a scene recording with no takes left disappears from the list
         if (L.auto) {
-          const flat = lines.filter((x) => x !== L).map((x) => ({part: x.part, text: x.text, ...(x.auto ? {auto: true} : {})}));
+          const flat = toFlat(lines.filter((x) => x !== L));
           fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
           lines = buildLines(flat);
           return json(res, {ok: true, left: 0, removedLine: true});
@@ -566,11 +589,10 @@ const server = http.createServer((req, res) => {
         String(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'))
           .replace(/[^\w\- ]/g, '')
           .trim() || 'Scene 1';
-      const flat = lines.map((l) => ({part: l.part, text: l.text, ...(l.auto ? {auto: true} : {})}));
-      // next number = highest existing suffix + 1, so names never collide
-      // even after deletions
-      const n =
-        Math.max(0, ...flat.filter((f) => f.part === part).map((f) => +(String(f.text).match(/_take(\d+)$/)?.[1] ?? 0))) + 1;
+      const flat = toFlat(lines);
+      // next number = highest existing number in this scene + 1, so folders
+      // never collide even after deletions
+      const n = Math.max(0, ...lines.filter((l) => l.part === part).map((l) => l.n ?? 0)) + 1;
       const slug = part.replace(/\s+/g, '').toLowerCase();
       // a new take goes at the end of its scene's block, a new scene at the end
       let at = flat.length;
@@ -580,7 +602,7 @@ const server = http.createServer((req, res) => {
           break;
         }
       }
-      flat.splice(at, 0, {part, text: `${slug}_take${n}`, auto: true});
+      flat.splice(at, 0, {part, text: `${slug}_take${n}`, n, auto: true});
       fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
       lines = buildLines(flat);
       json(res, {ok: true, count: lines.length, idx: at});
@@ -917,16 +939,30 @@ function render() {
   let html = '', lastPart = '';
   S.lines.forEach((l, i) => {
     if (l.part !== lastPart) { html += '<div class="part">' + l.part + '</div>'; lastPart = l.part; }
-    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')">' +
+    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
       '<span class="num">' + (i + 1) + '</span>' +
-      '<span class="t">' + l.text + '</span>' +
+      '<span class="t">' + esc(l.text) + '</span>' +
       ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
       '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
   });
   $('list').innerHTML = html;
 }
 
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
 window.goTo = (i) => { cur = i; render(); loadAudio(); };
+
+window.renameLine = async (e, i) => {
+  e.stopPropagation();
+  const cur0 = S.lines[i];
+  const name = prompt('Rename this entry', cur0.text);
+  if (name == null) return;
+  const t = name.trim();
+  if (!t || t === cur0.text) return;
+  const r = await api('/api/rename', {method:'POST', body: JSON.stringify({idx: i, text: t})});
+  if (r.error) { alert(r.error); return; }
+  tick();
+};
 
 window.selTake = async (k) => {
   const L = S.lines[cur];
