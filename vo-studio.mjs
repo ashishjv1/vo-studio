@@ -13,8 +13,8 @@
 //   script.json               the lines to read (see script.example.json)
 //   takes/<Part>/raw/NN.wav   raw capture, never modified
 //   takes/<Part>/NN.wav       cleaned take
-//   out/NNN.wav               final normalized clips
-//   out/vo-manifest.json      per-clip durations in script order
+//   final/NNN.wav             finalized, loudness-matched clips
+//   final/vo-manifest.json    per-clip durations in script order
 
 import {spawn, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
@@ -44,7 +44,7 @@ const setProjectPaths = (name) => {
   ROOT = path.join(PROJECTS_DIR, name);
   SCRIPT_FILE = path.join(ROOT, 'script.json');
   TAKES_DIR = path.join(ROOT, 'takes');
-  OUT_DIR = path.join(ROOT, 'out');
+  OUT_DIR = path.join(ROOT, 'final');
   SEL_FILE = path.join(TAKES_DIR, '.selected.json');
 };
 const listProjects = () => {
@@ -234,9 +234,10 @@ const migrateOldLayout = () => {
   const dest = path.join(PROJECTS_DIR, 'default');
   fs.mkdirSync(dest, {recursive: true});
   if (hadOld) {
-    for (const n of ['script.json', 'takes', 'out']) {
-      const src = path.join(WORK, n);
-      if (fs.existsSync(src)) fs.renameSync(src, path.join(dest, n));
+    // the old export dir was "out"; it becomes "final" per project
+    for (const [from, to] of [['script.json', 'script.json'], ['takes', 'takes'], ['out', 'final']]) {
+      const src = path.join(WORK, from);
+      if (fs.existsSync(src)) fs.renameSync(src, path.join(dest, to));
     }
   }
 };
@@ -244,6 +245,9 @@ const migrateOldLayout = () => {
 // switch the whole app to a project: repoint paths and reload its state
 const loadProject = (name) => {
   setProjectPaths(name);
+  // a project finalized under the old "out" name gets its folder renamed
+  const oldOut = path.join(ROOT, 'out');
+  if (fs.existsSync(oldOut) && !fs.existsSync(OUT_DIR)) fs.renameSync(oldOut, OUT_DIR);
   fs.mkdirSync(TAKES_DIR, {recursive: true});
   lines = [];
   loadScriptFile();
@@ -434,7 +438,7 @@ const finalize = async () => {
   fs.writeFileSync(path.join(OUT_DIR, 'vo-manifest.json'), JSON.stringify(manifest, null, 2));
   fs.rmSync(TMP_DIR, {recursive: true, force: true});
   const total = manifest.reduce((s, x) => s + x.sec, 0);
-  finalMsg = `done. ${manifest.length} clips in out/ (${(total / 60).toFixed(1)} min of speech), manifest written.`;
+  finalMsg = `done. ${manifest.length} clips in final/ (${(total / 60).toFixed(1)} min of speech), manifest written.`;
   finalizing = false;
 };
 
@@ -946,7 +950,7 @@ const HTML = /* html */ `<!doctype html>
       <button class="btn" id="addscene" title="start a new named scene">+ scene</button>
       <button class="btn" id="importopen">import</button>
       <button class="btn" id="settingsbtn">settings</button>
-      <button class="btn gold" id="finalize" title="normalize the selected take of every line to one loudness and export the final clips + manifest to out/">FINALIZE</button>
+      <button class="btn gold" id="finalize" title="normalize the selected take of every line to one loudness and export the finished clips + manifest to final/">FINALIZE</button>
     </div>
     <div id="bg"></div>
     <div id="hint"><kbd>space</kbd> record / stop &nbsp; <kbd>←</kbd><kbd>→</kbd> navigate</div>
@@ -1211,7 +1215,7 @@ $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(
 $('finalize').onclick = async () => {
   const done = S.lines.filter(l => l.has).length;
   if (!confirm('Finalize exports your voiceover: the selected take of every line is normalized to one ' +
-      'loudness (' + S.settings.lufs + ' LUFS across the whole read) and written to out/ as numbered clips ' +
+      'loudness (' + S.settings.lufs + ' LUFS across the whole read) and written to the final/ folder as numbered clips ' +
       'plus a duration manifest.\\n\\n' + done + ' of ' + S.lines.length + ' lines are recorded. Continue?')) return;
   const r = await api('/api/finalize', {method:'POST'});
   if (r.error) alert(r.error);

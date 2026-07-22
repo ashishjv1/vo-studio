@@ -61,12 +61,17 @@ After the script loads you pick a microphone once (it's remembered), and you rea
 
 ## Output
 
+Each project lives in its own folder:
+
 ```
-takes/<Part>/raw/NN.wav    raw captures, never modified
-takes/<Part>/NN.wav        cleaned takes
-out/NNN.wav                final normalized clips in script order
-out/vo-manifest.json       per-clip durations and text
+projects/<name>/script.json                     the lines/scenes
+projects/<name>/takes/<Part>/<NN>/raw_tK.wav    raw captures, never modified
+projects/<name>/takes/<Part>/<NN>/clean_tK.wav  cleaned takes
+projects/<name>/final/NNN.wav                    finalized, loudness-matched clips
+projects/<name>/final/vo-manifest.json           per-clip durations and text
 ```
+
+The `takes/` folder is your working set — every take you record and clean. The `final/` folder is only written when you press Finalize, and holds the finished, loudness-matched clips ready to drop into an edit.
 
 The manifest is the reason takes are per line. I feed it into a [Remotion](https://www.remotion.dev) project where every scene re-times itself to the actual read, but it's plain JSON and WAV so it fits any editor or pipeline.
 

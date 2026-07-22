@@ -1,6 +1,8 @@
-# recordings & outputs stay local
+# projects (recordings & finalized output) stay local
+projects/
 takes/
 out/
+final/
 .vo-tmp/
 .vo-studio.json
 script.json
