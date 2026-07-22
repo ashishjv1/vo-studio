@@ -67,31 +67,70 @@ const FINISH =
 // used only when DeepFilterNet is not installed
 const FALLBACK_DENOISE = 'afftdn=nr=12:nf=-40,';
 
-// ---- load the script ----
-if (!fs.existsSync(SCRIPT_FILE)) {
-  console.error(`No script found at ${SCRIPT_FILE}`);
-  console.error('Create one (see script.example.json): [{"part": "Intro", "text": "First line…"}, …]');
-  process.exit(1);
-}
-const raw = JSON.parse(fs.readFileSync(SCRIPT_FILE, 'utf8'));
-const flat = Array.isArray(raw) ? raw : (raw.parts ?? []).flatMap((p) => p.lines.map((t) => ({part: p.name, text: t})));
-if (!flat.length) {
-  console.error('script.json parsed but contains no lines');
-  process.exit(1);
-}
-const counters = {};
-const lines = flat.map((l) => {
-  const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
-  counters[part] = (counters[part] ?? 0) + 1;
-  const nn = String(counters[part]).padStart(2, '0');
-  return {
-    text: l.text,
-    part,
-    nn,
-    raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`),
-    clean: path.join(TAKES_DIR, part, `${nn}.wav`),
-  };
-});
+// ---- the script ----
+// lines can come from script.json, or be imported as plain text through the
+// UI (headings become parts, paragraphs are split into per-take sentences)
+let lines = [];
+
+const buildLines = (flat) => {
+  const counters = {};
+  return flat.map((l) => {
+    const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
+    counters[part] = (counters[part] ?? 0) + 1;
+    const nn = String(counters[part]).padStart(2, '0');
+    return {
+      text: l.text,
+      part,
+      nn,
+      raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`),
+      clean: path.join(TAKES_DIR, part, `${nn}.wav`),
+    };
+  });
+};
+
+const loadScriptFile = () => {
+  if (!fs.existsSync(SCRIPT_FILE)) return;
+  const raw = JSON.parse(fs.readFileSync(SCRIPT_FILE, 'utf8'));
+  const flat = Array.isArray(raw) ? raw : (raw.parts ?? []).flatMap((p) => p.lines.map((t) => ({part: p.name, text: t})));
+  if (flat.length) lines = buildLines(flat);
+};
+
+// plain text / markdown to lines. Heading-ish lines name the part, everything
+// else is split into sentences so each take stays one sentence.
+const parseScriptText = (text) => {
+  const flat = [];
+  let part = 'Script';
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    const md = line.match(/^#{1,6}\s+(.+)$/);
+    const label = line.match(/^(?:part|chapter|section|scene|act)\s*[\dIVX]*\s*[:.\-–]?\s*(.*)$/i);
+    const caps = line.length <= 42 && !/[.!?]$/.test(line) && line === line.toUpperCase() && /[A-Z]/.test(line);
+    if (md) {
+      part = md[1].trim();
+      continue;
+    }
+    if (label && !/[.!?]$/.test(line) && line.length <= 60) {
+      let name = (label[1] || line).trim() || line;
+      if (name === name.toUpperCase()) name = name.charAt(0) + name.slice(1).toLowerCase();
+      part = name;
+      continue;
+    }
+    if (caps) {
+      part = line.charAt(0) + line.slice(1).toLowerCase();
+      continue;
+    }
+    line = line.replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '');
+    const sentences = line.match(/[^.!?…]+[.!?…]+["')\]]*\s*|[^.!?…]+$/g) ?? [line];
+    for (const s of sentences) {
+      const t = s.trim();
+      if (t) flat.push({part, text: t});
+    }
+  }
+  return flat;
+};
+
+loadScriptFile();
 
 // ---- helpers ----
 const run = (cmd, args) =>
@@ -286,6 +325,33 @@ const server = http.createServer((req, res) => {
     });
   }
 
+  if (p === '/api/import' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      try {
+        const text = JSON.parse(body).text ?? '';
+        let flat;
+        try {
+          const asJson = JSON.parse(text);
+          flat = Array.isArray(asJson) ? asJson : (asJson.parts ?? []).flatMap((q) => q.lines.map((t) => ({part: q.name, text: t})));
+        } catch {
+          flat = parseScriptText(text);
+        }
+        if (!flat.length) return json(res, {error: 'no lines found in that text'}, 400);
+        fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+        lines = buildLines(flat);
+        status.clear();
+        doneInfo.clear();
+        latestJob.clear();
+        json(res, {ok: true, count: flat.length});
+      } catch (e) {
+        json(res, {error: e.message}, 400);
+      }
+    });
+    return;
+  }
+
   if (p === '/api/device' && req.method === 'POST') {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -300,6 +366,7 @@ const server = http.createServer((req, res) => {
   const mRec = p.match(/^\/api\/record\/(\d+)$/);
   if (mRec && req.method === 'POST') {
     if (!device) return json(res, {error: 'pick a microphone first'}, 400);
+    if (!lines[Number(mRec[1])]) return json(res, {error: 'no such line'}, 400);
     const ok = startRec(Number(mRec[1]));
     return json(res, ok ? {ok: true} : {error: 'already recording or finalizing'}, ok ? 200 : 409);
   }
@@ -310,6 +377,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/api/finalize' && req.method === 'POST') {
+    if (!lines.length) return json(res, {error: 'no script loaded'}, 400);
     const missing = lines.map((l, i) => (fs.existsSync(l.clean) ? null : i + 1)).filter((x) => x != null);
     if (missing.length) return json(res, {error: `missing lines: ${missing.join(', ')}`}, 400);
     if (finalizing) return json(res, {error: 'already finalizing'}, 409);
@@ -378,11 +446,31 @@ const HTML = /* html */ `<!doctype html>
   #hint { position:absolute; bottom:22px; right:44px; font-size:12px; color:rgba(232,226,212,0.35); }
   #micpick { position:fixed; inset:0; z-index:10; background:rgba(10,11,14,0.97); display:none; align-items:center; justify-content:center; flex-direction:column; gap:14px; }
   #micpick button { min-width:420px; }
+  #importer { position:fixed; inset:0; z-index:9; background:rgba(10,11,14,0.97); display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
+  #importer h2 { letter-spacing:.2em; color:var(--dim); font-size:16px; margin:0; }
+  #importer textarea { width:720px; height:300px; background:rgba(232,226,212,0.05); border:1.5px solid rgba(232,226,212,0.25);
+                       border-radius:10px; color:var(--bone); padding:16px; font-size:14px; font-family:Consolas,monospace; outline:none; resize:none; }
+  #importer textarea:focus { border-color:rgba(232,226,212,0.5); }
+  #importer .row { display:flex; gap:14px; }
+  #importer .note { font-size:12.5px; color:rgba(232,226,212,0.4); max-width:680px; text-align:center; line-height:1.7; }
+  #importer.drag textarea { border-color:var(--teal); }
   audio { height:36px; }
 </style>
 </head>
 <body>
 <div id="micpick"><h2 style="letter-spacing:.2em;color:var(--dim)">SELECT MICROPHONE</h2></div>
+<div id="importer">
+  <h2>LOAD YOUR SCRIPT</h2>
+  <div class="note">Paste your voiceover script below, or drop a .txt or .md file anywhere on this window.
+    Headings like "# Intro", "Chapter 2" or "OUTRO" become parts; everything else is split into one take per sentence.
+    The converted script is saved next to the app so you only do this once.</div>
+  <textarea id="scripttext" placeholder="# Intro&#10;Welcome to the show. Today we go deep under the hood.&#10;&#10;# Chapter 1&#10;Every big system is built from small parts. Let's look at the first one."></textarea>
+  <div class="row">
+    <input type="file" id="scriptfile" accept=".txt,.md,.markdown,.json" style="display:none" />
+    <button class="small" onclick="document.getElementById('scriptfile').click()">choose a file</button>
+    <button class="small" id="importbtn" style="border-color:var(--teal);color:var(--teal)">convert and start</button>
+  </div>
+</div>
 <div id="app">
   <div id="side"><h1>VO STUDIO</h1><div id="list"></div></div>
   <div id="main">
@@ -407,9 +495,19 @@ const api = (p, opt) => fetch(p, opt).then(r => r.json());
 
 async function tick() {
   S = await api('/api/state');
+  if (!S.lines.length) { $('importer').style.display = 'flex'; return; }
+  $('importer').style.display = 'none';
   if (!S.device) { if ($('micpick').style.display !== 'flex') showMics(); return; }
   if (!curInit) { const f = S.lines.findIndex(l => !l.has); cur = f === -1 ? 0 : f; curInit = true; }
   render();
+}
+
+async function doImport(text) {
+  if (!text || !text.trim()) return;
+  const r = await api('/api/import', {method:'POST', body: JSON.stringify({text})});
+  if (r.error) { alert(r.error); return; }
+  curInit = false;
+  tick();
 }
 
 function showMics() {
@@ -461,6 +559,16 @@ async function toggleRec() {
   tick();
 }
 
+$('importbtn').onclick = () => doImport($('scripttext').value);
+$('scriptfile').onchange = (e) => { const f = e.target.files[0]; if (f) f.text().then(doImport); };
+document.addEventListener('dragover', (e) => { e.preventDefault(); $('importer').classList.add('drag'); });
+document.addEventListener('dragleave', () => $('importer').classList.remove('drag'));
+document.addEventListener('drop', (e) => {
+  e.preventDefault();
+  $('importer').classList.remove('drag');
+  const f = e.dataTransfer.files[0];
+  if (f) f.text().then(doImport);
+});
 $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
@@ -469,6 +577,7 @@ $('finalize').onclick = async () => {
   if (r.error) alert(r.error);
 };
 document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'TEXTAREA' || !S || !S.lines.length) return;
   if (e.code === 'Space') { e.preventDefault(); toggleRec(); }
   if (e.code === 'ArrowRight') $('next').click();
   if (e.code === 'ArrowLeft') $('prev').click();
@@ -495,7 +604,8 @@ const boot = (port, tries) => {
   server.listen(port, () => {
     const url = `http://localhost:${port}`;
     console.log(`VO Studio → ${url}`);
-    console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
+    if (lines.length) console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
+    else console.log('no script.json yet, paste or drop your script in the browser window');
     console.log(`denoise: ${DF_EXE ? 'DeepFilterNet (' + DF_EXE + ')' : 'ffmpeg afftdn fallback (install deep-filter for best results)'}`);
     if (!process.argv.includes('--no-open')) {
       spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], {stdio: 'ignore', detached: true});

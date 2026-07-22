@@ -42,23 +42,25 @@ cd vo-studio
 
 Download the `deep-filter` binary from the [DeepFilterNet releases page](https://github.com/Rikorose/DeepFilterNet/releases) and put it next to `vo-studio.mjs`. This step is optional but recommended.
 
-Write your script as `script.json` (copy `script.example.json` to start):
-
-```json
-[
-  {"part": "Intro",     "text": "Welcome to the show."},
-  {"part": "Intro",     "text": "Today we go deep."},
-  {"part": "Chapter 1", "text": "Let's start with the basics."}
-]
-```
-
 Then run it:
 
 ```
 node vo-studio.mjs
 ```
 
-or double-click `VO Studio.bat`. The browser opens, you pick a microphone once (it's remembered), and you read. You can close it any time; on relaunch it puts you back on the first unrecorded line.
+or double-click `VO Studio.bat`. The browser opens and asks for your script. Paste it in, or drop a `.txt` or `.md` file on the window. No special format needed, just write it the way you'd write any script:
+
+```
+# Intro
+Welcome to the show. Today we go deep under the hood.
+
+Chapter 1
+Every big system is built from small parts. Let's look at the first one.
+```
+
+Headings (`# Intro`, `Chapter 2`, `OUTRO`) become parts, and paragraphs are split into one take per sentence. The converted script is saved as `script.json` next to the app, so you only do this once per project. If you'd rather manage the file yourself, `script.json` is a plain list of `{"part", "text"}` entries (see `script.example.json`) and you can edit it directly.
+
+After the script loads you pick a microphone once (it's remembered), and you read. Close it any time; on relaunch it puts you back on the first unrecorded line.
 
 ## Output
 
