@@ -283,7 +283,8 @@ const queueClean = (idx, k) => {
       }
       const clean = path.join(job, 'clean.wav');
       await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings), clean]);
-      if (latestJob.get(idx) === id) {
+      // the take may have been deleted while this job was in the queue
+      if (latestJob.get(idx) === id && fs.existsSync(rawTake(L, k))) {
         fs.copyFileSync(clean, cleanTake(L, k));
         durCache.set(`${idx}:${k}`, ffprobeDuration(cleanTake(L, k)));
         // the freshest take becomes the selected one
@@ -487,6 +488,42 @@ const server = http.createServer((req, res) => {
     return json(res, {ok: true, queued});
   }
 
+  if (p === '/api/deltake' && req.method === 'POST') {
+    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {idx, k} = JSON.parse(body);
+      const L = lines[idx];
+      if (!L) return json(res, {error: 'no such line'}, 400);
+      if (recIdx === idx) return json(res, {error: 'stop the recording first'}, 409);
+      fs.rmSync(rawTake(L, k), {force: true});
+      fs.rmSync(cleanTake(L, k), {force: true});
+      durCache.delete(`${idx}:${k}`);
+      const ks = takesOf(L);
+      if (selected[selKey(L)] === k) {
+        // hand the selection to the newest remaining take
+        const nk = ks.length ? ks[ks.length - 1] : null;
+        if (nk != null && fs.existsSync(cleanTake(L, nk))) {
+          selected[selKey(L)] = nk;
+          fs.copyFileSync(cleanTake(L, nk), L.clean);
+        } else {
+          delete selected[selKey(L)];
+          fs.rmSync(L.clean, {force: true});
+        }
+        saveSel();
+        doneInfo.delete(idx);
+      }
+      if (!ks.length) {
+        fs.rmSync(L.clean, {force: true});
+        status.delete(idx);
+        doneInfo.delete(idx);
+      }
+      json(res, {ok: true, left: ks.length});
+    });
+    return;
+  }
+
   if (p === '/api/select' && req.method === 'POST') {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -649,6 +686,8 @@ const HTML = /* html */ `<!doctype html>
           color:var(--dim); cursor:pointer; font-variant-numeric:tabular-nums; transition:border-color .15s, color .15s; }
   .chip:hover { border-color:rgba(232,226,212,0.45); color:var(--bone); }
   .chip.sel { border-color:var(--teal); color:var(--teal); background:rgba(0,168,150,0.08); }
+  .chip .x { margin-left:7px; color:var(--faint); font-size:13px; }
+  .chip .x:hover { color:var(--coral); }
   #controls { margin-top:20px; display:flex; gap:10px; align-items:center; }
   audio { height:38px; border-radius:10px; }
   #bg { position:absolute; bottom:20px; left:40px; font-size:12px; color:var(--faint); font-family:Consolas,monospace; }
@@ -813,7 +852,8 @@ function render() {
   // one chip per take, newest last; the selected one is what finalize uses
   $('takes').innerHTML = (L.takes || []).map(t =>
     '<span class="chip' + (t.k === L.sel ? ' sel' : '') + '" onclick="selTake(' + t.k + ')" title="click to listen and select">take ' + t.k +
-    (t.sec != null ? ' · ' + t.sec.toFixed(1) + ' s' : t.clean ? '' : ' · cleaning…') + '</span>').join('');
+    (t.sec != null ? ' · ' + t.sec.toFixed(1) + ' s' : t.clean ? '' : ' · cleaning…') +
+    '<span class="x" onclick="delTake(event,' + t.k + ')" title="delete this take">×</span></span>').join('');
   // reload the player when a new take lands or the selection changes
   const fp = cur + '|' + (L.sel ?? '') + '|' + (L.takes || []).map(t => t.k + (t.clean ? 'c' : '')).join(',');
   if (fp !== lastFP) { lastFP = fp; loadAudio(); }
@@ -838,6 +878,15 @@ window.selTake = async (k) => {
   if (r.error) { alert(r.error); return; }
   await tick();
   $('player').play();
+};
+
+window.delTake = async (e, k) => {
+  e.stopPropagation();
+  if (!confirm('Delete take ' + k + '? The raw recording is removed too.')) return;
+  const r = await api('/api/deltake', {method:'POST', body: JSON.stringify({idx: cur, k})});
+  if (r.error) { alert(r.error); return; }
+  lastFP = '';
+  tick();
 };
 
 function loadAudio() {
