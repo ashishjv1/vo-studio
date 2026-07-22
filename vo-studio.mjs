@@ -264,13 +264,13 @@ const doneInfo = new Map();
 let queueTail = Promise.resolve();
 let pendingJobs = 0;
 
-const queueClean = (idx, k) => {
+const queueClean = (L, k) => {
+  const key = selKey(L);
   const id = ++jobSeq;
-  latestJob.set(idx, id);
-  status.set(idx, 'cleaning');
+  latestJob.set(key, id);
+  status.set(key, 'cleaning');
   pendingJobs++;
   queueTail = queueTail.then(async () => {
-    const L = lines[idx];
     const job = path.join(TMP_DIR, `job-${id}`);
     try {
       fs.mkdirSync(job, {recursive: true});
@@ -284,20 +284,20 @@ const queueClean = (idx, k) => {
       const clean = path.join(job, 'clean.wav');
       await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings), clean]);
       // the take may have been deleted while this job was in the queue
-      if (latestJob.get(idx) === id && fs.existsSync(rawTake(L, k))) {
+      if (latestJob.get(key) === id && fs.existsSync(rawTake(L, k))) {
         fs.copyFileSync(clean, cleanTake(L, k));
-        durCache.set(`${idx}:${k}`, ffprobeDuration(cleanTake(L, k)));
+        durCache.set(`${key}:${k}`, ffprobeDuration(cleanTake(L, k)));
         // the freshest take becomes the selected one
-        selected[selKey(L)] = k;
+        selected[key] = k;
         saveSel();
         fs.copyFileSync(clean, L.clean);
         const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
         const peak = vd.match(/max_volume:\s*(-?[\d.]+)/)?.[1] ?? '?';
-        doneInfo.set(idx, {sec: ffprobeDuration(L.clean), peak});
-        status.set(idx, 'done');
+        doneInfo.set(key, {sec: ffprobeDuration(L.clean), peak});
+        status.set(key, 'done');
       }
     } catch (e) {
-      if (latestJob.get(idx) === id) status.set(idx, `error: ${e.message.split('\n')[0]}`);
+      if (latestJob.get(key) === id) status.set(key, `error: ${e.message.split('\n')[0]}`);
     } finally {
       pendingJobs--;
       fs.rmSync(job, {recursive: true, force: true});
@@ -327,10 +327,10 @@ const startRec = (idx) => {
     recIdx = null;
     if (idxDone == null) return;
     if (fs.existsSync(out) && ffprobeDuration(out) > 0.3) {
-      queueClean(idxDone, k);
+      queueClean(L, k);
     } else {
       fs.rmSync(out, {force: true});
-      status.set(idxDone, `error: capture failed. ${err.slice(-160)}`);
+      status.set(selKey(L), `error: capture failed. ${err.slice(-160)}`);
     }
   });
   return true;
@@ -406,20 +406,21 @@ const server = http.createServer((req, res) => {
       finalMsg,
       lines: lines.map((l, i) => {
         const ks = takesOf(l);
+        const key = selKey(l);
         return {
           i,
           part: l.part,
           nn: l.nn,
           text: l.text,
           has: fs.existsSync(l.clean),
-          st: status.get(i) ?? null,
-          info: doneInfo.get(i) ?? null,
-          sel: selected[selKey(l)] ?? (ks.length ? ks[ks.length - 1] : null),
+          st: status.get(key) ?? null,
+          info: doneInfo.get(key) ?? null,
+          sel: selected[key] ?? (ks.length ? ks[ks.length - 1] : null),
           takes: ks.map((k) => {
             const c = fs.existsSync(cleanTake(l, k));
-            const key = `${i}:${k}`;
-            if (c && !durCache.has(key)) durCache.set(key, ffprobeDuration(cleanTake(l, k)));
-            return {k, clean: c, sec: c ? durCache.get(key) : null};
+            const dk = `${key}:${k}`;
+            if (c && !durCache.has(dk)) durCache.set(dk, ffprobeDuration(cleanTake(l, k)));
+            return {k, clean: c, sec: c ? durCache.get(dk) : null};
           }),
         };
       }),
@@ -445,6 +446,7 @@ const server = http.createServer((req, res) => {
         status.clear();
         doneInfo.clear();
         latestJob.clear();
+        durCache.clear();
         json(res, {ok: true, count: flat.length});
       } catch (e) {
         json(res, {error: e.message}, 400);
@@ -476,12 +478,12 @@ const server = http.createServer((req, res) => {
   if (p === '/api/reclean' && req.method === 'POST') {
     if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
     let queued = 0;
-    lines.forEach((l, i) => {
+    lines.forEach((l) => {
       const ks = takesOf(l);
       const k = selected[selKey(l)] ?? (ks.length ? ks[ks.length - 1] : null);
       if (k != null && fs.existsSync(rawTake(l, k))) {
-        durCache.delete(`${i}:${k}`);
-        queueClean(i, k);
+        durCache.delete(`${selKey(l)}:${k}`);
+        queueClean(l, k);
         queued++;
       }
     });
@@ -497,27 +499,28 @@ const server = http.createServer((req, res) => {
       const L = lines[idx];
       if (!L) return json(res, {error: 'no such line'}, 400);
       if (recIdx === idx) return json(res, {error: 'stop the recording first'}, 409);
+      const key = selKey(L);
       fs.rmSync(rawTake(L, k), {force: true});
       fs.rmSync(cleanTake(L, k), {force: true});
-      durCache.delete(`${idx}:${k}`);
+      durCache.delete(`${key}:${k}`);
       const ks = takesOf(L);
-      if (selected[selKey(L)] === k) {
+      if (selected[key] === k) {
         // hand the selection to the newest remaining take
         const nk = ks.length ? ks[ks.length - 1] : null;
         if (nk != null && fs.existsSync(cleanTake(L, nk))) {
-          selected[selKey(L)] = nk;
+          selected[key] = nk;
           fs.copyFileSync(cleanTake(L, nk), L.clean);
         } else {
-          delete selected[selKey(L)];
+          delete selected[key];
           fs.rmSync(L.clean, {force: true});
         }
         saveSel();
-        doneInfo.delete(idx);
+        doneInfo.delete(key);
       }
       if (!ks.length) {
         fs.rmSync(L.clean, {force: true});
-        status.delete(idx);
-        doneInfo.delete(idx);
+        status.delete(key);
+        doneInfo.delete(key);
       }
       json(res, {ok: true, left: ks.length});
     });
@@ -534,7 +537,7 @@ const server = http.createServer((req, res) => {
       selected[selKey(L)] = k;
       saveSel();
       fs.copyFileSync(cleanTake(L, k), L.clean);
-      doneInfo.delete(idx);
+      doneInfo.delete(selKey(L));
       json(res, {ok: true});
     });
     return;
@@ -542,13 +545,30 @@ const server = http.createServer((req, res) => {
 
   if (p === '/api/addline' && req.method === 'POST') {
     if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
-    const part = 'Takes';
-    const n = lines.filter((l) => l.part === part).length + 1;
-    const flat = lines.map((l) => ({part: l.part, text: l.text}));
-    flat.push({part, text: `Take ${n}`});
-    fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
-    lines = buildLines(flat);
-    return json(res, {ok: true, count: lines.length});
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const req_ = body ? JSON.parse(body) : {};
+      const part =
+        String(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'))
+          .replace(/[^\w\- ]/g, '')
+          .trim() || 'Scene 1';
+      const flat = lines.map((l) => ({part: l.part, text: l.text}));
+      const n = flat.filter((f) => f.part === part).length + 1;
+      // a new take goes at the end of its scene's block, a new scene at the end
+      let at = flat.length;
+      for (let i = flat.length - 1; i >= 0; i--) {
+        if (flat[i].part === part) {
+          at = i + 1;
+          break;
+        }
+      }
+      flat.splice(at, 0, {part, text: `Take ${n}`});
+      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+      lines = buildLines(flat);
+      json(res, {ok: true, count: lines.length, idx: at});
+    });
+    return;
   }
 
   if (p === '/api/device' && req.method === 'POST') {
@@ -663,6 +683,8 @@ const HTML = /* html */ `<!doctype html>
   .ln .t { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .ln .tick { flex:none; font-size:11px; color:var(--teal); width:14px; text-align:right; }
   .ln .tick.miss { color:rgba(232,226,212,0.14); }
+  .ln .cnt { flex:none; font-size:10px; color:var(--yellow); border:1px solid rgba(255,210,0,0.35); border-radius:8px;
+             padding:0 5px; font-variant-numeric:tabular-nums; }
 
   #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; }
   #crumb { position:absolute; top:24px; left:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim); text-transform:uppercase; }
@@ -772,10 +794,11 @@ const HTML = /* html */ `<!doctype html>
       <audio id="player" controls></audio>
       <button class="btn icon" id="prev" title="previous line">←</button>
       <button class="btn icon" id="next" title="next line">→</button>
-      <button class="btn" id="addline">+ take</button>
+      <button class="btn" id="addline" title="add another take slot to the current scene">+ take</button>
+      <button class="btn" id="addscene" title="start a new named scene">+ scene</button>
       <button class="btn" id="importopen">import</button>
       <button class="btn" id="settingsbtn">settings</button>
-      <button class="btn gold" id="finalize">FINALIZE</button>
+      <button class="btn gold" id="finalize" title="normalize the selected take of every line to one loudness and export the final clips + manifest to out/">FINALIZE</button>
     </div>
     <div id="bg"></div>
     <div id="hint"><kbd>space</kbd> record / stop &nbsp; <kbd>←</kbd><kbd>→</kbd> navigate</div>
@@ -812,14 +835,21 @@ async function doImport(text) {
   tick();
 }
 
-async function addTake() {
-  const r = await api('/api/addline', {method:'POST'});
+async function addTake(part) {
+  const body = part ? {part} : (S && S.lines.length ? {part: S.lines[cur].part} : {});
+  const r = await api('/api/addline', {method:'POST', body: JSON.stringify(body)});
   if (r.error) { alert(r.error); return; }
   S = await api('/api/state');
-  cur = S.lines.length - 1;
+  cur = r.idx != null ? r.idx : S.lines.length - 1;
   curInit = true;
+  lastFP = '';
   render();
   loadAudio();
+}
+
+function addScene() {
+  const name = prompt('Scene name');
+  if (name && name.trim()) addTake(name.trim());
 }
 
 function showMics() {
@@ -864,6 +894,7 @@ function render() {
     html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')">' +
       '<span class="num">' + (i + 1) + '</span>' +
       '<span class="t">' + l.text + '</span>' +
+      ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
       '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
   });
   $('list').innerHTML = html;
@@ -947,8 +978,9 @@ $('ssave').onclick = () => saveSettings(false);
 $('sreclean').onclick = () => saveSettings(true);
 $('sclose').onclick = () => { $('settings').style.display = 'none'; };
 $('importbtn').onclick = () => doImport($('scripttext').value);
-$('skipbtn').onclick = addTake;
-$('addline').onclick = addTake;
+$('skipbtn').onclick = () => addTake('Scene 1');
+$('addline').onclick = () => addTake();
+$('addscene').onclick = addScene;
 $('importopen').onclick = () => { importOpen = true; setImporter(true, true); };
 $('importclose').onclick = () => { importOpen = false; setImporter(false, true); };
 $('scriptfile').onchange = (e) => { const f = e.target.files[0]; if (f) f.text().then(doImport); };
@@ -964,6 +996,10 @@ $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
 $('finalize').onclick = async () => {
+  const done = S.lines.filter(l => l.has).length;
+  if (!confirm('Finalize exports your voiceover: the selected take of every line is normalized to one ' +
+      'loudness (' + S.settings.lufs + ' LUFS across the whole read) and written to out/ as numbered clips ' +
+      'plus a duration manifest.\n\n' + done + ' of ' + S.lines.length + ' lines are recorded. Continue?')) return;
   const r = await api('/api/finalize', {method:'POST'});
   if (r.error) alert(r.error);
 };
