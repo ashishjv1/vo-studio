@@ -111,8 +111,9 @@ const buildLines = (flat) => {
       text: l.text,
       part,
       nn,
-      raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`),
-      clean: path.join(TAKES_DIR, part, `${nn}.wav`),
+      raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`), // pre-versioning layout, migrated on boot
+      clean: path.join(TAKES_DIR, part, `${nn}.wav`), // the selected take, used by finalize
+      dir: path.join(TAKES_DIR, part, nn), // raw_tK.wav / clean_tK.wav versions
     };
   });
 };
@@ -160,6 +161,49 @@ const parseScriptText = (text) => {
 };
 
 loadScriptFile();
+
+// ---- take versions ----
+// every recording of a line is kept: raw_tK.wav straight off the mic,
+// clean_tK.wav after processing. The selected take is copied to the
+// canonical NN.wav that finalize uses. Nothing is ever overwritten.
+const SEL_FILE = path.join(TAKES_DIR, '.selected.json');
+const selected = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(SEL_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+})();
+const selKey = (L) => `${L.part}/${L.nn}`;
+const saveSel = () => {
+  fs.mkdirSync(TAKES_DIR, {recursive: true});
+  fs.writeFileSync(SEL_FILE, JSON.stringify(selected, null, 2));
+};
+const rawTake = (L, k) => path.join(L.dir, `raw_t${k}.wav`);
+const cleanTake = (L, k) => path.join(L.dir, `clean_t${k}.wav`);
+const takesOf = (L) => {
+  if (!fs.existsSync(L.dir)) return [];
+  const ks = new Set();
+  for (const f of fs.readdirSync(L.dir)) {
+    const m = f.match(/^(?:raw|clean)_t(\d+)\.wav$/);
+    if (m) ks.add(+m[1]);
+  }
+  return [...ks].sort((a, b) => a - b);
+};
+const durCache = new Map();
+
+// single-take recordings from the old layout become take 1
+const migrateLegacy = () => {
+  for (const L of lines) {
+    if (fs.existsSync(L.raw) && !fs.existsSync(rawTake(L, 1))) {
+      fs.mkdirSync(L.dir, {recursive: true});
+      fs.copyFileSync(L.raw, rawTake(L, 1));
+      if (fs.existsSync(L.clean)) fs.copyFileSync(L.clean, cleanTake(L, 1));
+      if (selected[selKey(L)] == null) selected[selKey(L)] = 1;
+    }
+  }
+};
+migrateLegacy();
 
 // ---- helpers ----
 const run = (cmd, args) =>
@@ -220,7 +264,7 @@ const doneInfo = new Map();
 let queueTail = Promise.resolve();
 let pendingJobs = 0;
 
-const queueClean = (idx) => {
+const queueClean = (idx, k) => {
   const id = ++jobSeq;
   latestJob.set(idx, id);
   status.set(idx, 'cleaning');
@@ -231,7 +275,7 @@ const queueClean = (idx) => {
     try {
       fs.mkdirSync(job, {recursive: true});
       const take = path.join(job, 'take.wav');
-      await run('ffmpeg', ['-hide_banner', '-y', '-i', L.raw, '-ar', '48000', '-ac', '1', take]);
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', rawTake(L, k), '-ar', '48000', '-ac', '1', take]);
       if (settings.noise > 0) {
         const dfArgs = ['-o', job, '-a', String(settings.noise)];
         if (settings.postfilter) dfArgs.push('--pf');
@@ -240,6 +284,11 @@ const queueClean = (idx) => {
       const clean = path.join(job, 'clean.wav');
       await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings), clean]);
       if (latestJob.get(idx) === id) {
+        fs.copyFileSync(clean, cleanTake(L, k));
+        durCache.set(`${idx}:${k}`, ffprobeDuration(cleanTake(L, k)));
+        // the freshest take becomes the selected one
+        selected[selKey(L)] = k;
+        saveSel();
         fs.copyFileSync(clean, L.clean);
         const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
         const peak = vd.match(/max_volume:\s*(-?[\d.]+)/)?.[1] ?? '?';
@@ -258,12 +307,15 @@ const queueClean = (idx) => {
 const startRec = (idx) => {
   if (recProc || finalizing) return false;
   const L = lines[idx];
-  fs.mkdirSync(path.dirname(L.raw), {recursive: true});
+  const ks = takesOf(L);
+  const k = ks.length ? ks[ks.length - 1] + 1 : 1;
+  fs.mkdirSync(L.dir, {recursive: true});
   recIdx = idx;
   recStart = Date.now();
+  const out = rawTake(L, k);
   recProc = spawn(
     'ffmpeg',
-    ['-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`, '-ar', '48000', '-ac', '1', L.raw],
+    ['-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`, '-ar', '48000', '-ac', '1', out],
     {stdio: ['pipe', 'ignore', 'pipe']}
   );
   let err = '';
@@ -272,9 +324,11 @@ const startRec = (idx) => {
     const idxDone = recIdx;
     recProc = null;
     recIdx = null;
-    if (idxDone != null && fs.existsSync(lines[idxDone].raw) && ffprobeDuration(lines[idxDone].raw) > 0.3) {
-      queueClean(idxDone);
-    } else if (idxDone != null) {
+    if (idxDone == null) return;
+    if (fs.existsSync(out) && ffprobeDuration(out) > 0.3) {
+      queueClean(idxDone, k);
+    } else {
+      fs.rmSync(out, {force: true});
       status.set(idxDone, `error: capture failed. ${err.slice(-160)}`);
     }
   });
@@ -349,15 +403,25 @@ const server = http.createServer((req, res) => {
       pending: pendingJobs,
       finalizing,
       finalMsg,
-      lines: lines.map((l, i) => ({
-        i,
-        part: l.part,
-        nn: l.nn,
-        text: l.text,
-        has: fs.existsSync(l.clean),
-        st: status.get(i) ?? null,
-        info: doneInfo.get(i) ?? null,
-      })),
+      lines: lines.map((l, i) => {
+        const ks = takesOf(l);
+        return {
+          i,
+          part: l.part,
+          nn: l.nn,
+          text: l.text,
+          has: fs.existsSync(l.clean),
+          st: status.get(i) ?? null,
+          info: doneInfo.get(i) ?? null,
+          sel: selected[selKey(l)] ?? (ks.length ? ks[ks.length - 1] : null),
+          takes: ks.map((k) => {
+            const c = fs.existsSync(cleanTake(l, k));
+            const key = `${i}:${k}`;
+            if (c && !durCache.has(key)) durCache.set(key, ffprobeDuration(cleanTake(l, k)));
+            return {k, clean: c, sec: c ? durCache.get(key) : null};
+          }),
+        };
+      }),
     });
   }
 
@@ -412,12 +476,31 @@ const server = http.createServer((req, res) => {
     if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
     let queued = 0;
     lines.forEach((l, i) => {
-      if (fs.existsSync(l.raw)) {
-        queueClean(i);
+      const ks = takesOf(l);
+      const k = selected[selKey(l)] ?? (ks.length ? ks[ks.length - 1] : null);
+      if (k != null && fs.existsSync(rawTake(l, k))) {
+        durCache.delete(`${i}:${k}`);
+        queueClean(i, k);
         queued++;
       }
     });
     return json(res, {ok: true, queued});
+  }
+
+  if (p === '/api/select' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {idx, k} = JSON.parse(body);
+      const L = lines[idx];
+      if (!L || !fs.existsSync(cleanTake(L, k))) return json(res, {error: 'that take is not ready yet'}, 400);
+      selected[selKey(L)] = k;
+      saveSel();
+      fs.copyFileSync(cleanTake(L, k), L.clean);
+      doneInfo.delete(idx);
+      json(res, {ok: true});
+    });
+    return;
   }
 
   if (p === '/api/addline' && req.method === 'POST') {
@@ -467,10 +550,24 @@ const server = http.createServer((req, res) => {
     return json(res, {ok: true});
   }
 
+  const mAudK = p.match(/^\/audio\/(\d+)\/(\d+)$/);
+  if (mAudK) {
+    const L = lines[Number(mAudK[1])];
+    const k = Number(mAudK[2]);
+    const f = L && fs.existsSync(cleanTake(L, k)) ? cleanTake(L, k) : L && fs.existsSync(rawTake(L, k)) ? rawTake(L, k) : null;
+    if (!f) {
+      res.writeHead(404);
+      return res.end();
+    }
+    res.writeHead(200, {'Content-Type': 'audio/wav', 'Cache-Control': 'no-store'});
+    return fs.createReadStream(f).pipe(res);
+  }
+
   const mAud = p.match(/^\/audio\/(\d+)$/);
   if (mAud) {
     const L = lines[Number(mAud[1])];
-    const f = L && fs.existsSync(L.clean) ? L.clean : L && fs.existsSync(L.raw) ? L.raw : null;
+    const ks = L ? takesOf(L) : [];
+    const f = L && fs.existsSync(L.clean) ? L.clean : ks.length ? rawTake(L, ks[ks.length - 1]) : null;
     if (!f) {
       res.writeHead(404);
       return res.end();
@@ -547,7 +644,12 @@ const HTML = /* html */ `<!doctype html>
   #recbtn.rec .core { width:32px; height:32px; border-radius:8px; }
   @keyframes pulse { 50% { box-shadow:0 0 40px rgba(255,79,94,0.55); } }
   #rectime { font-size:12px; color:var(--dim); font-family:Consolas,monospace; letter-spacing:0.06em; font-variant-numeric:tabular-nums; }
-  #controls { margin-top:24px; display:flex; gap:10px; align-items:center; }
+  #takes { margin-top:20px; display:flex; gap:8px; min-height:30px; flex-wrap:wrap; justify-content:center; max-width:800px; }
+  .chip { padding:5px 13px; border-radius:999px; border:1px solid rgba(232,226,212,0.18); font-size:12px;
+          color:var(--dim); cursor:pointer; font-variant-numeric:tabular-nums; transition:border-color .15s, color .15s; }
+  .chip:hover { border-color:rgba(232,226,212,0.45); color:var(--bone); }
+  .chip.sel { border-color:var(--teal); color:var(--teal); background:rgba(0,168,150,0.08); }
+  #controls { margin-top:20px; display:flex; gap:10px; align-items:center; }
   audio { height:38px; border-radius:10px; }
   #bg { position:absolute; bottom:20px; left:40px; font-size:12px; color:var(--faint); font-family:Consolas,monospace; }
   #hint { position:absolute; bottom:20px; right:40px; font-size:11.5px; color:var(--faint); }
@@ -626,6 +728,7 @@ const HTML = /* html */ `<!doctype html>
       <button id="recbtn" title="record / stop"><span class="core"></span></button>
       <div id="rectime"></div>
     </div>
+    <div id="takes"></div>
     <div id="controls">
       <audio id="player" controls></audio>
       <button class="btn icon" id="prev" title="previous line">←</button>
@@ -640,7 +743,7 @@ const HTML = /* html */ `<!doctype html>
   </div>
 </div>
 <script>
-let S = null, cur = 0, curInit = false;
+let S = null, cur = 0, curInit = false, lastFP = '';
 const $ = (id) => document.getElementById(id);
 const api = (p, opt) => fetch(p, opt).then(r => r.json());
 
@@ -707,6 +810,13 @@ function render() {
   else if (L.has) meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + ' s · peak ' + L.info.peak + ' dB' : '') + '</span>';
   else meta = 'no take yet';
   $('meta').innerHTML = meta;
+  // one chip per take, newest last; the selected one is what finalize uses
+  $('takes').innerHTML = (L.takes || []).map(t =>
+    '<span class="chip' + (t.k === L.sel ? ' sel' : '') + '" onclick="selTake(' + t.k + ')" title="click to listen and select">take ' + t.k +
+    (t.sec != null ? ' · ' + t.sec.toFixed(1) + ' s' : t.clean ? '' : ' · cleaning…') + '</span>').join('');
+  // reload the player when a new take lands or the selection changes
+  const fp = cur + '|' + (L.sel ?? '') + '|' + (L.takes || []).map(t => t.k + (t.clean ? 'c' : '')).join(',');
+  if (fp !== lastFP) { lastFP = fp; loadAudio(); }
   $('bg').textContent = [S.pending ? S.pending + ' take(s) cleaning in background' : '', S.finalMsg || ''].filter(Boolean).join('   |   ');
   let html = '', lastPart = '';
   S.lines.forEach((l, i) => {
@@ -721,14 +831,32 @@ function render() {
 
 window.goTo = (i) => { cur = i; render(); loadAudio(); };
 
+window.selTake = async (k) => {
+  const L = S.lines[cur];
+  if (L.sel === k) { $('player').src = '/audio/' + cur + '/' + k + '?t=' + Date.now(); $('player').play(); return; }
+  const r = await api('/api/select', {method:'POST', body: JSON.stringify({idx: cur, k})});
+  if (r.error) { alert(r.error); return; }
+  await tick();
+  $('player').play();
+};
+
 function loadAudio() {
   const L = S && S.lines[cur];
-  $('player').src = L && (L.has || L.st) ? '/audio/' + cur + '?t=' + Date.now() : '';
+  $('player').src = L && (L.has || (L.takes && L.takes.length)) ? '/audio/' + cur + '?t=' + Date.now() : '';
 }
 
 async function toggleRec() {
   if (!S) return;
-  if (S.recording != null) { await api('/api/stop', {method:'POST'}); setTimeout(async () => { await tick(); if (cur < S.lines.length - 1 && S.recording == null) { cur++; render(); } }, 600); }
+  if (S.recording != null) {
+    // only move on automatically after the FIRST take of a line;
+    // on a retake, stay put so the new take can be auditioned
+    const firstTake = (S.lines[cur].takes || []).length <= 1;
+    await api('/api/stop', {method:'POST'});
+    setTimeout(async () => {
+      await tick();
+      if (firstTake && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
+    }, 600);
+  }
   else { await api('/api/record/' + cur, {method:'POST'}); }
   tick();
 }
