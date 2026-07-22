@@ -50,7 +50,29 @@ const findDF = () => {
   const hit = (which.stdout ?? '').split('\n')[0]?.trim();
   return hit && fs.existsSync(hit) ? hit : null;
 };
-const DF_EXE = findDF();
+let DF_EXE = findDF();
+
+// DeepFilterNet is required. If the binary isn't on disk yet, fetch the
+// Windows build from the official releases once and keep it next to the app.
+const ensureDF = async () => {
+  if (DF_EXE) return;
+  const dest = path.join(HERE, 'deep-filter.exe');
+  console.log('deep-filter not found. Downloading DeepFilterNet (one time, ~26 MB)…');
+  const rel = await (
+    await fetch('https://api.github.com/repos/Rikorose/DeepFilterNet/releases/latest', {
+      headers: {'user-agent': 'vo-studio'},
+    })
+  ).json();
+  const asset = (rel.assets ?? []).find((a) => /^deep-filter-.*windows.*\.exe$/i.test(a.name));
+  if (!asset) throw new Error('no Windows deep-filter binary in the latest DeepFilterNet release');
+  const res = await fetch(asset.browser_download_url);
+  if (!res.ok) throw new Error(`download failed with HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1048576) throw new Error('download came back suspiciously small, not saving it');
+  fs.writeFileSync(dest, buf);
+  DF_EXE = dest;
+  console.log(`downloaded ${asset.name} (${(buf.length / 1048576).toFixed(1)} MB)`);
+};
 
 // processing settings, adjustable from the UI and persisted in .vo-studio.json.
 // noise maps to deep-filter --atten-lim-db: 100 removes as much as the model
@@ -73,8 +95,6 @@ const buildFinish = (s) =>
   ]
     .filter(Boolean)
     .join(',');
-// used only when DeepFilterNet is not installed
-const FALLBACK_DENOISE = 'afftdn=nr=12:nf=-40,';
 
 // ---- the script ----
 // lines can come from script.json, or be imported as plain text through the
@@ -191,7 +211,7 @@ let recIdx = null;
 let recProc = null;
 let recStart = 0;
 let finalizing = false;
-let finalMsg = DF_EXE ? '' : 'deep-filter not found, using ffmpeg afftdn fallback for denoise';
+let finalMsg = '';
 
 let jobSeq = 0;
 const latestJob = new Map();
@@ -212,15 +232,13 @@ const queueClean = (idx) => {
       fs.mkdirSync(job, {recursive: true});
       const take = path.join(job, 'take.wav');
       await run('ffmpeg', ['-hide_banner', '-y', '-i', L.raw, '-ar', '48000', '-ac', '1', take]);
-      const useDF = DF_EXE && settings.noise > 0;
-      if (useDF) {
+      if (settings.noise > 0) {
         const dfArgs = ['-o', job, '-a', String(settings.noise)];
         if (settings.postfilter) dfArgs.push('--pf');
         await run(DF_EXE, [...dfArgs, take]); // overwrites take.wav in place
       }
       const clean = path.join(job, 'clean.wav');
-      const denoise = !useDF && settings.noise > 0 ? FALLBACK_DENOISE : '';
-      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', denoise + buildFinish(settings), clean]);
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings), clean]);
       if (latestJob.get(idx) === id) {
         fs.copyFileSync(clean, L.clean);
         const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
@@ -803,10 +821,25 @@ const boot = (port, tries) => {
     console.log(`VO Studio → ${url}`);
     if (lines.length) console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
     else console.log('no script.json yet, paste or drop your script in the browser window');
-    console.log(`denoise: ${DF_EXE ? 'DeepFilterNet (' + DF_EXE + ')' : 'ffmpeg afftdn fallback (install deep-filter for best results)'}`);
+    console.log(`denoise: DeepFilterNet (${DF_EXE})`);
     if (!process.argv.includes('--no-open')) {
       spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], {stdio: 'ignore', detached: true});
     }
   });
 };
-boot(PORT, 20);
+const main = async () => {
+  try {
+    await ensureDF();
+  } catch (e) {
+    console.error(`DeepFilterNet is required and the automatic download failed: ${e.message}`);
+    console.error('Get deep-filter for Windows from https://github.com/Rikorose/DeepFilterNet/releases');
+    console.error('and put it next to vo-studio.mjs, then run the app again.');
+    process.exit(1);
+  }
+  if (process.argv.includes('--setup')) {
+    console.log('setup complete, DeepFilterNet is in place');
+    return;
+  }
+  boot(PORT, 20);
+};
+main();

@@ -31,20 +31,15 @@ Finalize then applies the measured uniform gain with a true-peak limiter.
 
 All of this is tunable from the settings panel in the app: how much noise to remove (DeepFilterNet's attenuation limit, so you can keep some natural room instead of full suppression), an optional post-filter for the gaps between words, de-esser strength, presence EQ, compression on or off, and the loudness target. Because raw takes are never modified, changing settings comes with a re-clean button that reprocesses everything you've already recorded.
 
-If the DeepFilterNet binary isn't found the app falls back to ffmpeg's afftdn filter so everything still works, but DeepFilterNet is noticeably better and worth the download.
+DeepFilterNet is a hard requirement. The app downloads the binary automatically on first start (about 26 MB, one time) and won't run without it, so every take gets the real model rather than silently degrading to a worse denoiser.
 
 ## Setup
 
-You need Windows, Node 22 or newer, and ffmpeg on your PATH. Recording uses ffmpeg's DirectShow capture.
+Windows only for now, since recording uses ffmpeg's DirectShow capture.
 
-```
-git clone https://github.com/ashishjv1/vo-studio
-cd vo-studio
-```
+Grab the repo (git clone, or Code, Download ZIP, extract), then double-click **`Install VO Studio.bat`**. It checks for Node and FFmpeg and installs them with winget if they're missing, downloads the DeepFilterNet binary into the app folder automatically, and puts a VO Studio shortcut on your Desktop. That's the whole install.
 
-Download the `deep-filter` binary from the [DeepFilterNet releases page](https://github.com/Rikorose/DeepFilterNet/releases) and put it next to `vo-studio.mjs`. This step is optional but recommended.
-
-Then run it:
+If you already have Node 22+ and ffmpeg on your PATH you can skip the installer and just run it directly; the app fetches deep-filter by itself on first start:
 
 ```
 node vo-studio.mjs
