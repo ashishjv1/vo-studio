@@ -481,11 +481,25 @@ setInterval(tick, 800);
 
 // ---- boot ----
 fs.rmSync(TMP_DIR, {recursive: true, force: true});
-server.listen(PORT, () => {
-  console.log(`VO Studio → http://localhost:${PORT}`);
-  console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
-  console.log(`denoise: ${DF_EXE ? 'DeepFilterNet (' + DF_EXE + ')' : 'ffmpeg afftdn fallback (install deep-filter for best results)'}`);
-  if (!process.argv.includes('--no-open')) {
-    spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', `http://localhost:${PORT}`] : [`http://localhost:${PORT}`], {stdio: 'ignore', detached: true});
-  }
-});
+// if the port is taken (a stale instance, another app), walk up to the next free one
+const boot = (port, tries) => {
+  server.once('error', (e) => {
+    if (e.code === 'EADDRINUSE' && tries > 0) {
+      console.log(`port ${port} is busy, trying ${port + 1}`);
+      boot(port + 1, tries - 1);
+    } else {
+      console.error(e.message);
+      process.exit(1);
+    }
+  });
+  server.listen(port, () => {
+    const url = `http://localhost:${port}`;
+    console.log(`VO Studio → ${url}`);
+    console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
+    console.log(`denoise: ${DF_EXE ? 'DeepFilterNet (' + DF_EXE + ')' : 'ffmpeg afftdn fallback (install deep-filter for best results)'}`);
+    if (!process.argv.includes('--no-open')) {
+      spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], {stdio: 'ignore', detached: true});
+    }
+  });
+};
+boot(PORT, 20);
