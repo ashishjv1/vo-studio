@@ -1,0 +1,491 @@
+#!/usr/bin/env node
+// VO Studio
+//
+// Local recording booth for voiceover scripts. Runs a small server with a
+// browser UI, captures per-line takes through ffmpeg, and cleans each take
+// in a background queue (DeepFilterNet if available, then an ffmpeg
+// finishing chain). Finalize measures loudness across the whole read,
+// applies one uniform gain to -16 LUFS and writes a duration manifest.
+//
+//   node vo-studio.mjs [--script script.json] [--port 4321] [--no-open]
+//
+// Files, relative to the working directory:
+//   script.json               the lines to read (see script.example.json)
+//   takes/<Part>/raw/NN.wav   raw capture, never modified
+//   takes/<Part>/NN.wav       cleaned take
+//   out/NNN.wav               final normalized clips
+//   out/vo-manifest.json      per-clip durations in script order
+
+import {spawn, spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const WORK = process.cwd();
+
+const arg = (name, dflt) => {
+  const i = process.argv.indexOf(name);
+  return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : dflt;
+};
+const SCRIPT_FILE = path.resolve(WORK, arg('--script', 'script.json'));
+const PORT = Number(arg('--port', 4321));
+const TAKES_DIR = path.join(WORK, 'takes');
+const OUT_DIR = path.join(WORK, 'out');
+const TMP_DIR = path.join(WORK, '.vo-tmp');
+const CFG = path.join(WORK, '.vo-studio.json');
+
+// DeepFilterNet binary: --df flag, next to this script, ./tools, or PATH
+const findDF = () => {
+  const cand = [
+    arg('--df', null),
+    path.join(HERE, 'deep-filter.exe'),
+    path.join(HERE, 'tools', 'deep-filter.exe'),
+    path.join(WORK, 'deep-filter.exe'),
+    path.join(WORK, 'tools', 'deep-filter.exe'),
+  ].filter(Boolean);
+  for (const c of cand) if (fs.existsSync(c)) return c;
+  const which = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['deep-filter'], {encoding: 'utf8'});
+  const hit = (which.stdout ?? '').split('\n')[0]?.trim();
+  return hit && fs.existsSync(hit) ? hit : null;
+};
+const DF_EXE = findDF();
+
+// finishing chain applied after denoise, ends with head/tail silence trim
+const FINISH =
+  'highpass=f=70,' +
+  'deesser=i=0.32,' +
+  'equalizer=f=300:t=q:w=1.5:g=-2,' +
+  'equalizer=f=4200:t=q:w=1.2:g=2.5,' +
+  'treble=g=1.5:f=9000,' +
+  'acompressor=threshold=-20dB:ratio=3:attack=5:release=250,' +
+  'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.15,' +
+  'areverse,' +
+  'silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.25,' +
+  'areverse';
+// used only when DeepFilterNet is not installed
+const FALLBACK_DENOISE = 'afftdn=nr=12:nf=-40,';
+
+// ---- load the script ----
+if (!fs.existsSync(SCRIPT_FILE)) {
+  console.error(`No script found at ${SCRIPT_FILE}`);
+  console.error('Create one (see script.example.json): [{"part": "Intro", "text": "First line…"}, …]');
+  process.exit(1);
+}
+const raw = JSON.parse(fs.readFileSync(SCRIPT_FILE, 'utf8'));
+const flat = Array.isArray(raw) ? raw : (raw.parts ?? []).flatMap((p) => p.lines.map((t) => ({part: p.name, text: t})));
+if (!flat.length) {
+  console.error('script.json parsed but contains no lines');
+  process.exit(1);
+}
+const counters = {};
+const lines = flat.map((l) => {
+  const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
+  counters[part] = (counters[part] ?? 0) + 1;
+  const nn = String(counters[part]).padStart(2, '0');
+  return {
+    text: l.text,
+    part,
+    nn,
+    raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`),
+    clean: path.join(TAKES_DIR, part, `${nn}.wav`),
+  };
+});
+
+// ---- helpers ----
+const run = (cmd, args) =>
+  new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, {stdio: ['ignore', 'pipe', 'pipe']});
+    let err = '';
+    p.stderr.on('data', (d) => (err += d));
+    p.on('close', (code) =>
+      code === 0 ? resolve(err) : reject(new Error(`${path.basename(cmd)} exit ${code}\n${err.slice(-600)}`))
+    );
+    p.on('error', reject);
+  });
+
+const ffprobeDuration = (file) => {
+  const r = spawnSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file],
+    {encoding: 'utf8'}
+  );
+  return Number(r.stdout.trim());
+};
+
+const listMics = () => {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], {
+    encoding: 'utf8',
+  });
+  const mics = [];
+  for (const line of (r.stderr ?? '').split('\n')) {
+    const m = line.match(/"(.+)"\s+\(audio\)/);
+    if (m) mics.push(m[1]);
+  }
+  return mics;
+};
+
+const loadDevice = () => {
+  try {
+    return JSON.parse(fs.readFileSync(CFG, 'utf8')).device ?? null;
+  } catch {
+    return null;
+  }
+};
+const saveDevice = (device) => fs.writeFileSync(CFG, JSON.stringify({device}, null, 2));
+
+// ---- state ----
+let device = loadDevice();
+let recIdx = null;
+let recProc = null;
+let recStart = 0;
+let finalizing = false;
+let finalMsg = DF_EXE ? '' : 'deep-filter not found, using ffmpeg afftdn fallback for denoise';
+
+let jobSeq = 0;
+const latestJob = new Map();
+const status = new Map();
+const doneInfo = new Map();
+let queueTail = Promise.resolve();
+let pendingJobs = 0;
+
+const queueClean = (idx) => {
+  const id = ++jobSeq;
+  latestJob.set(idx, id);
+  status.set(idx, 'cleaning');
+  pendingJobs++;
+  queueTail = queueTail.then(async () => {
+    const L = lines[idx];
+    const job = path.join(TMP_DIR, `job-${id}`);
+    try {
+      fs.mkdirSync(job, {recursive: true});
+      const take = path.join(job, 'take.wav');
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', L.raw, '-ar', '48000', '-ac', '1', take]);
+      if (DF_EXE) await run(DF_EXE, ['-o', job, take]); // overwrites take.wav in place
+      const clean = path.join(job, 'clean.wav');
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', (DF_EXE ? '' : FALLBACK_DENOISE) + FINISH, clean]);
+      if (latestJob.get(idx) === id) {
+        fs.copyFileSync(clean, L.clean);
+        const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
+        const peak = vd.match(/max_volume:\s*(-?[\d.]+)/)?.[1] ?? '?';
+        doneInfo.set(idx, {sec: ffprobeDuration(L.clean), peak});
+        status.set(idx, 'done');
+      }
+    } catch (e) {
+      if (latestJob.get(idx) === id) status.set(idx, `error: ${e.message.split('\n')[0]}`);
+    } finally {
+      pendingJobs--;
+      fs.rmSync(job, {recursive: true, force: true});
+    }
+  });
+};
+
+const startRec = (idx) => {
+  if (recProc || finalizing) return false;
+  const L = lines[idx];
+  fs.mkdirSync(path.dirname(L.raw), {recursive: true});
+  recIdx = idx;
+  recStart = Date.now();
+  recProc = spawn(
+    'ffmpeg',
+    ['-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`, '-ar', '48000', '-ac', '1', L.raw],
+    {stdio: ['pipe', 'ignore', 'pipe']}
+  );
+  let err = '';
+  recProc.stderr.on('data', (d) => (err += d));
+  recProc.on('close', () => {
+    const idxDone = recIdx;
+    recProc = null;
+    recIdx = null;
+    if (idxDone != null && fs.existsSync(lines[idxDone].raw) && ffprobeDuration(lines[idxDone].raw) > 0.3) {
+      queueClean(idxDone);
+    } else if (idxDone != null) {
+      status.set(idxDone, `error: capture failed. ${err.slice(-160)}`);
+    }
+  });
+  return true;
+};
+
+const stopRec = () => {
+  if (recProc) recProc.stdin.write('q');
+};
+
+const finalize = async () => {
+  finalizing = true;
+  finalMsg = 'waiting for background cleaning…';
+  await queueTail;
+  finalMsg = 'measuring loudness across the whole read…';
+  fs.mkdirSync(TMP_DIR, {recursive: true});
+  const listFile = path.join(TMP_DIR, 'concat.txt');
+  fs.writeFileSync(listFile, lines.map((l) => `file '${l.clean.replace(/\\/g, '/')}'`).join('\n'));
+  const res = spawnSync(
+    'ffmpeg',
+    ['-hide_banner', '-f', 'concat', '-safe', '0', '-i', listFile, '-af', 'loudnorm=print_format=json', '-f', 'null', '-'],
+    {encoding: 'utf8'}
+  );
+  const m = (res.stderr ?? '').match(/"input_i"\s*:\s*"(-?[\d.]+)"/);
+  if (!m) throw new Error('could not measure loudness');
+  const gainDb = -16 - Number(m[1]);
+  fs.rmSync(OUT_DIR, {recursive: true, force: true});
+  fs.mkdirSync(OUT_DIR, {recursive: true});
+  const manifest = [];
+  for (let i = 0; i < lines.length; i++) {
+    finalMsg = `normalizing ${i + 1}/${lines.length} (${gainDb.toFixed(1)} dB)…`;
+    const id = String(i + 1).padStart(3, '0');
+    const out = path.join(OUT_DIR, `${id}.wav`);
+    await run('ffmpeg', [
+      '-hide_banner', '-y',
+      '-i', lines[i].clean,
+      '-af', `volume=${gainDb.toFixed(3)}dB,alimiter=limit=0.84:level=disabled`,
+      out,
+    ]);
+    manifest.push({src: `${id}.wav`, part: lines[i].part, text: lines[i].text, sec: Number(ffprobeDuration(out).toFixed(3))});
+  }
+  fs.writeFileSync(path.join(OUT_DIR, 'vo-manifest.json'), JSON.stringify(manifest, null, 2));
+  fs.rmSync(TMP_DIR, {recursive: true, force: true});
+  const total = manifest.reduce((s, x) => s + x.sec, 0);
+  finalMsg = `done. ${manifest.length} clips in out/ (${(total / 60).toFixed(1)} min of speech), manifest written.`;
+  finalizing = false;
+};
+
+// ---- HTTP ----
+const json = (res, obj, code = 200) => {
+  res.writeHead(code, {'Content-Type': 'application/json'});
+  res.end(JSON.stringify(obj));
+};
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const p = url.pathname;
+
+  if (p === '/') {
+    res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+    return res.end(HTML);
+  }
+
+  if (p === '/api/state') {
+    return json(res, {
+      device,
+      mics: device ? undefined : listMics(),
+      df: Boolean(DF_EXE),
+      recording: recIdx,
+      recSec: recIdx != null ? (Date.now() - recStart) / 1000 : 0,
+      pending: pendingJobs,
+      finalizing,
+      finalMsg,
+      lines: lines.map((l, i) => ({
+        i,
+        part: l.part,
+        nn: l.nn,
+        text: l.text,
+        has: fs.existsSync(l.clean),
+        st: status.get(i) ?? null,
+        info: doneInfo.get(i) ?? null,
+      })),
+    });
+  }
+
+  if (p === '/api/device' && req.method === 'POST') {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      device = JSON.parse(body).device;
+      saveDevice(device);
+      json(res, {ok: true});
+    });
+    return;
+  }
+
+  const mRec = p.match(/^\/api\/record\/(\d+)$/);
+  if (mRec && req.method === 'POST') {
+    if (!device) return json(res, {error: 'pick a microphone first'}, 400);
+    const ok = startRec(Number(mRec[1]));
+    return json(res, ok ? {ok: true} : {error: 'already recording or finalizing'}, ok ? 200 : 409);
+  }
+
+  if (p === '/api/stop' && req.method === 'POST') {
+    stopRec();
+    return json(res, {ok: true});
+  }
+
+  if (p === '/api/finalize' && req.method === 'POST') {
+    const missing = lines.map((l, i) => (fs.existsSync(l.clean) ? null : i + 1)).filter((x) => x != null);
+    if (missing.length) return json(res, {error: `missing lines: ${missing.join(', ')}`}, 400);
+    if (finalizing) return json(res, {error: 'already finalizing'}, 409);
+    finalize().catch((e) => {
+      finalizing = false;
+      finalMsg = `error: ${e.message}`;
+    });
+    return json(res, {ok: true});
+  }
+
+  const mAud = p.match(/^\/audio\/(\d+)$/);
+  if (mAud) {
+    const L = lines[Number(mAud[1])];
+    const f = L && fs.existsSync(L.clean) ? L.clean : L && fs.existsSync(L.raw) ? L.raw : null;
+    if (!f) {
+      res.writeHead(404);
+      return res.end();
+    }
+    res.writeHead(200, {'Content-Type': 'audio/wav', 'Cache-Control': 'no-store'});
+    return fs.createReadStream(f).pipe(res);
+  }
+
+  res.writeHead(404);
+  res.end('not found');
+});
+
+// ---- UI (single page, zero dependencies) ----
+const HTML = /* html */ `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>VO Studio</title>
+<style>
+  :root { --night:#0A0B0E; --bone:#E8E2D4; --dim:rgba(232,226,212,0.55); --coral:#FF4F5E; --teal:#00A896; --yellow:#FFD200; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--night); color:var(--bone); font-family:'Segoe UI',system-ui,sans-serif;
+         background-image: radial-gradient(rgba(232,226,212,0.05) 1.5px, transparent 1.5px); background-size: 44px 44px; }
+  #app { display:flex; height:100vh; }
+  #side { width:390px; overflow-y:auto; border-right:1px solid rgba(232,226,212,0.12); padding:14px; }
+  #side h1 { font-size:15px; letter-spacing:0.25em; color:var(--dim); font-weight:600; margin:6px 4px 14px; }
+  .part { font-size:11px; letter-spacing:0.2em; color:var(--coral); margin:14px 4px 6px; text-transform:uppercase; }
+  .ln { padding:7px 10px; border-radius:8px; cursor:pointer; font-size:12.5px; color:var(--dim);
+        display:flex; gap:8px; align-items:baseline; }
+  .ln:hover { background:rgba(232,226,212,0.06); }
+  .ln.cur { background:rgba(0,168,150,0.14); color:var(--bone); outline:1px solid rgba(0,168,150,0.4); }
+  .ln .tick { width:14px; flex:none; color:var(--teal); }
+  .ln .tick.miss { color:rgba(232,226,212,0.2); }
+  #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:40px; position:relative; }
+  #crumb { position:absolute; top:26px; left:44px; font-size:13px; letter-spacing:0.22em; color:var(--dim); }
+  #crumb b { color:var(--bone); font-weight:600; }
+  #text { font-size:30px; line-height:1.55; max-width:900px; text-align:center; font-family:Georgia,serif; }
+  #meta { margin-top:26px; height:22px; font-size:14px; color:var(--dim); font-family:Consolas,monospace; }
+  #meta .ok { color:var(--teal); } #meta .err { color:var(--coral); }
+  #recbtn { margin-top:34px; width:110px; height:110px; border-radius:50%; border:4px solid var(--coral);
+            background:rgba(255,79,94,0.1); color:var(--coral); font-size:16px; letter-spacing:0.1em;
+            cursor:pointer; transition:all .15s; }
+  #recbtn:hover { background:rgba(255,79,94,0.22); }
+  #recbtn.rec { background:var(--coral); color:#fff; box-shadow:0 0 44px rgba(255,79,94,0.6); animation:pulse 1.2s infinite; }
+  @keyframes pulse { 50% { box-shadow:0 0 70px rgba(255,79,94,0.9);} }
+  #controls { margin-top:26px; display:flex; gap:14px; align-items:center; }
+  button.small { background:none; border:1.5px solid rgba(232,226,212,0.3); color:var(--bone); border-radius:8px;
+                 padding:9px 18px; cursor:pointer; font-size:13px; }
+  button.small:hover { border-color:var(--bone); }
+  #finalize { border-color:var(--yellow); color:var(--yellow); }
+  #bg { position:absolute; bottom:22px; left:44px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
+  #hint { position:absolute; bottom:22px; right:44px; font-size:12px; color:rgba(232,226,212,0.35); }
+  #micpick { position:fixed; inset:0; z-index:10; background:rgba(10,11,14,0.97); display:none; align-items:center; justify-content:center; flex-direction:column; gap:14px; }
+  #micpick button { min-width:420px; }
+  audio { height:36px; }
+</style>
+</head>
+<body>
+<div id="micpick"><h2 style="letter-spacing:.2em;color:var(--dim)">SELECT MICROPHONE</h2></div>
+<div id="app">
+  <div id="side"><h1>VO STUDIO</h1><div id="list"></div></div>
+  <div id="main">
+    <div id="crumb"></div>
+    <div id="text"></div>
+    <div id="meta"></div>
+    <button id="recbtn">REC</button>
+    <div id="controls">
+      <audio id="player" controls></audio>
+      <button class="small" id="prev">← prev</button>
+      <button class="small" id="next">next →</button>
+      <button class="small" id="finalize">FINALIZE</button>
+    </div>
+    <div id="bg"></div>
+    <div id="hint">space = record/stop · ←/→ = navigate</div>
+  </div>
+</div>
+<script>
+let S = null, cur = 0, curInit = false;
+const $ = (id) => document.getElementById(id);
+const api = (p, opt) => fetch(p, opt).then(r => r.json());
+
+async function tick() {
+  S = await api('/api/state');
+  if (!S.device) { if ($('micpick').style.display !== 'flex') showMics(); return; }
+  if (!curInit) { const f = S.lines.findIndex(l => !l.has); cur = f === -1 ? 0 : f; curInit = true; }
+  render();
+}
+
+function showMics() {
+  const box = $('micpick'); box.style.display = 'flex';
+  while (box.children.length > 1) box.removeChild(box.lastChild);
+  (S.mics || []).forEach(m => {
+    const b = document.createElement('button'); b.className = 'small'; b.textContent = m;
+    b.onclick = async () => { await api('/api/device', {method:'POST', body: JSON.stringify({device: m})}); box.style.display='none'; tick(); };
+    box.appendChild(b);
+  });
+}
+
+function render() {
+  const L = S.lines[cur];
+  const done = S.lines.filter(l => l.has).length;
+  $('crumb').innerHTML = '<b>' + L.part + '</b> · line ' + (+L.nn) + ' &nbsp;·&nbsp; overall ' + (cur+1) + '/' + S.lines.length + ' &nbsp;·&nbsp; ' + done + ' recorded';
+  $('text').textContent = L.text;
+  const rec = S.recording === cur;
+  $('recbtn').className = rec ? 'rec' : '';
+  $('recbtn').textContent = rec ? S.recSec.toFixed(1) + 's' : (L.has ? 'RETAKE' : 'REC');
+  let meta = '';
+  if (L.st === 'cleaning') meta = 'cleaning…';
+  else if (L.st && L.st.startsWith('error')) meta = '<span class="err">' + L.st + '</span>';
+  else if (L.has) meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + 's · peak ' + L.info.peak + ' dB' : '') + '</span>';
+  else meta = 'no take yet';
+  $('meta').innerHTML = meta;
+  $('bg').textContent = [S.pending ? S.pending + ' take(s) cleaning in background' : '', S.finalMsg || ''].filter(Boolean).join('   |   ');
+  let html = '', lastPart = '';
+  S.lines.forEach((l, i) => {
+    if (l.part !== lastPart) { html += '<div class="part">' + l.part + '</div>'; lastPart = l.part; }
+    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')">' +
+      '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span>' +
+      '<span>' + l.text.slice(0, 46) + (l.text.length > 46 ? '…' : '') + '</span></div>';
+  });
+  $('list').innerHTML = html;
+}
+
+window.goTo = (i) => { cur = i; render(); loadAudio(); };
+
+function loadAudio() {
+  const L = S && S.lines[cur];
+  $('player').src = L && (L.has || L.st) ? '/audio/' + cur + '?t=' + Date.now() : '';
+}
+
+async function toggleRec() {
+  if (!S) return;
+  if (S.recording != null) { await api('/api/stop', {method:'POST'}); setTimeout(async () => { await tick(); if (cur < S.lines.length - 1 && S.recording == null) { cur++; render(); } }, 600); }
+  else { await api('/api/record/' + cur, {method:'POST'}); }
+  tick();
+}
+
+$('recbtn').onclick = toggleRec;
+$('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
+$('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
+$('finalize').onclick = async () => {
+  const r = await api('/api/finalize', {method:'POST'});
+  if (r.error) alert(r.error);
+};
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); toggleRec(); }
+  if (e.code === 'ArrowRight') $('next').click();
+  if (e.code === 'ArrowLeft') $('prev').click();
+});
+tick();
+setInterval(tick, 800);
+</script>
+</body>
+</html>`;
+
+// ---- boot ----
+fs.rmSync(TMP_DIR, {recursive: true, force: true});
+server.listen(PORT, () => {
+  console.log(`VO Studio → http://localhost:${PORT}`);
+  console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
+  console.log(`denoise: ${DF_EXE ? 'DeepFilterNet (' + DF_EXE + ')' : 'ffmpeg afftdn fallback (install deep-filter for best results)'}`);
+  if (!process.argv.includes('--no-open')) {
+    spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', `http://localhost:${PORT}`] : [`http://localhost:${PORT}`], {stdio: 'ignore', detached: true});
+  }
+});

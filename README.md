@@ -1,0 +1,86 @@
+# VO Studio
+
+Record a voiceover script line by line. Each take gets cleaned in the background while you keep reading, so when you finish the last line the whole voiceover is already denoised, EQ'd, compressed, trimmed and loudness matched. There is no separate cleanup step.
+
+![VO Studio](docs/screenshot.png)
+
+I built this because I record narration for my own videos and got tired of the routine. Record everything, export, drag it through a denoiser, trim every clip, normalize, re-export. Now I read the script once and I'm done.
+
+## How it works
+
+The app is a single Node file that runs a local server and opens a page in your browser. Your script shows up as a teleprompter with a sidebar listing every line. Press space, read the line, press space again. The take is saved and a background worker starts cleaning it while you move on to the next line.
+
+When every line has a take, press Finalize. It measures loudness across the entire read (all clips concatenated, not per clip, so quiet sentences don't get pumped up against loud ones), applies one uniform gain to hit -16 LUFS, and writes the final clips plus a manifest with the exact duration of each one.
+
+The raw captures are never touched. If you ever want to reprocess with different settings, they're all still there.
+
+## The cleaning chain
+
+Per take, in order:
+
+| Stage | Purpose |
+|---|---|
+| DeepFilterNet | deep learning denoise and dereverb |
+| High-pass at 70 Hz | rumble, desk thumps |
+| De-esser | sibilance |
+| EQ | cut 300 Hz boxiness, small presence lift at 4.2 kHz, air above 9 kHz |
+| Compressor 3:1 | evens the performance out |
+| Silence trim | clean head and tail |
+
+Finalize then applies the measured uniform gain with a true-peak limiter.
+
+If the DeepFilterNet binary isn't found the app falls back to ffmpeg's afftdn filter so everything still works, but DeepFilterNet is noticeably better and worth the download.
+
+## Setup
+
+You need Windows, Node 22 or newer, and ffmpeg on your PATH. Recording uses ffmpeg's DirectShow capture.
+
+```
+git clone https://github.com/ashishjv1/vo-studio
+cd vo-studio
+```
+
+Download the `deep-filter` binary from the [DeepFilterNet releases page](https://github.com/Rikorose/DeepFilterNet/releases) and put it next to `vo-studio.mjs`. This step is optional but recommended.
+
+Write your script as `script.json` (copy `script.example.json` to start):
+
+```json
+[
+  {"part": "Intro",     "text": "Welcome to the show."},
+  {"part": "Intro",     "text": "Today we go deep."},
+  {"part": "Chapter 1", "text": "Let's start with the basics."}
+]
+```
+
+Then run it:
+
+```
+node vo-studio.mjs
+```
+
+or double-click `VO Studio.bat`. The browser opens, you pick a microphone once (it's remembered), and you read. You can close it any time; on relaunch it puts you back on the first unrecorded line.
+
+## Output
+
+```
+takes/<Part>/raw/NN.wav    raw captures, never modified
+takes/<Part>/NN.wav        cleaned takes
+out/NNN.wav                final normalized clips in script order
+out/vo-manifest.json       per-clip durations and text
+```
+
+The manifest is the reason takes are per line. I feed it into a [Remotion](https://www.remotion.dev) project where every scene re-times itself to the actual read, but it's plain JSON and WAV so it fits any editor or pipeline.
+
+## Options
+
+```
+node vo-studio.mjs [--script my-script.json] [--port 4321] [--df path/to/deep-filter.exe] [--no-open]
+```
+
+## Credits
+
+The denoising is [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schroeter and contributors. It's an excellent open source speech enhancement model and it does the heaviest lifting in this chain, so go star it. Capture, filtering and loudness measurement are [FFmpeg](https://ffmpeg.org). The recording workflow, background pipeline, UI and finishing chain are mine.
+
+## License
+
+[MIT](LICENSE)

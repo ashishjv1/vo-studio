@@ -1,0 +1,10 @@
+# recordings & outputs stay local
+takes/
+out/
+.vo-tmp/
+.vo-studio.json
+script.json
+
+# binaries, download deep-filter from the DeepFilterNet releases page
+deep-filter*
+tools/
