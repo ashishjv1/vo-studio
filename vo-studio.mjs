@@ -352,6 +352,17 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (p === '/api/addline' && req.method === 'POST') {
+    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    const part = 'Takes';
+    const n = lines.filter((l) => l.part === part).length + 1;
+    const flat = lines.map((l) => ({part: l.part, text: l.text}));
+    flat.push({part, text: `Take ${n}`});
+    fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+    lines = buildLines(flat);
+    return json(res, {ok: true, count: lines.length});
+  }
+
   if (p === '/api/device' && req.method === 'POST') {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -463,12 +474,15 @@ const HTML = /* html */ `<!doctype html>
   <h2>LOAD YOUR SCRIPT</h2>
   <div class="note">Paste your voiceover script below, or drop a .txt or .md file anywhere on this window.
     Headings like "# Intro", "Chapter 2" or "OUTRO" become parts; everything else is split into one take per sentence.
-    The converted script is saved next to the app so you only do this once.</div>
+    The converted script is saved next to the app so you only do this once.
+    No script handy? Skip and just record; takes are numbered as you go.</div>
   <textarea id="scripttext" placeholder="# Intro&#10;Welcome to the show. Today we go deep under the hood.&#10;&#10;# Chapter 1&#10;Every big system is built from small parts. Let's look at the first one."></textarea>
   <div class="row">
     <input type="file" id="scriptfile" accept=".txt,.md,.markdown,.json" style="display:none" />
     <button class="small" onclick="document.getElementById('scriptfile').click()">choose a file</button>
     <button class="small" id="importbtn" style="border-color:var(--teal);color:var(--teal)">convert and start</button>
+    <button class="small" id="skipbtn">skip, just record</button>
+    <button class="small" id="importclose" style="display:none">close</button>
   </div>
 </div>
 <div id="app">
@@ -482,6 +496,8 @@ const HTML = /* html */ `<!doctype html>
       <audio id="player" controls></audio>
       <button class="small" id="prev">← prev</button>
       <button class="small" id="next">next →</button>
+      <button class="small" id="addline">+ take</button>
+      <button class="small" id="importopen">import</button>
       <button class="small" id="finalize">FINALIZE</button>
     </div>
     <div id="bg"></div>
@@ -493,10 +509,18 @@ let S = null, cur = 0, curInit = false;
 const $ = (id) => document.getElementById(id);
 const api = (p, opt) => fetch(p, opt).then(r => r.json());
 
+let importOpen = false;
+
+function setImporter(show, dismissible) {
+  $('importer').style.display = show ? 'flex' : 'none';
+  $('skipbtn').style.display = dismissible ? 'none' : '';
+  $('importclose').style.display = dismissible ? '' : 'none';
+}
+
 async function tick() {
   S = await api('/api/state');
-  if (!S.lines.length) { $('importer').style.display = 'flex'; return; }
-  $('importer').style.display = 'none';
+  if (!S.lines.length) { setImporter(true, false); return; }
+  if (!importOpen) setImporter(false, true);
   if (!S.device) { if ($('micpick').style.display !== 'flex') showMics(); return; }
   if (!curInit) { const f = S.lines.findIndex(l => !l.has); cur = f === -1 ? 0 : f; curInit = true; }
   render();
@@ -506,8 +530,19 @@ async function doImport(text) {
   if (!text || !text.trim()) return;
   const r = await api('/api/import', {method:'POST', body: JSON.stringify({text})});
   if (r.error) { alert(r.error); return; }
+  importOpen = false;
   curInit = false;
   tick();
+}
+
+async function addTake() {
+  const r = await api('/api/addline', {method:'POST'});
+  if (r.error) { alert(r.error); return; }
+  S = await api('/api/state');
+  cur = S.lines.length - 1;
+  curInit = true;
+  render();
+  loadAudio();
 }
 
 function showMics() {
@@ -560,6 +595,10 @@ async function toggleRec() {
 }
 
 $('importbtn').onclick = () => doImport($('scripttext').value);
+$('skipbtn').onclick = addTake;
+$('addline').onclick = addTake;
+$('importopen').onclick = () => { importOpen = true; setImporter(true, true); };
+$('importclose').onclick = () => { importOpen = false; setImporter(false, true); };
 $('scriptfile').onchange = (e) => { const f = e.target.files[0]; if (f) f.text().then(doImport); };
 document.addEventListener('dragover', (e) => { e.preventDefault(); $('importer').classList.add('drag'); });
 document.addEventListener('dragleave', () => $('importer').classList.remove('drag'));
