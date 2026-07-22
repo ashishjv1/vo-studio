@@ -422,50 +422,80 @@ const HTML = /* html */ `<!doctype html>
 <meta charset="utf-8" />
 <title>VO Studio</title>
 <style>
-  :root { --night:#0A0B0E; --bone:#E8E2D4; --dim:rgba(232,226,212,0.55); --coral:#FF4F5E; --teal:#00A896; --yellow:#FFD200; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--night); color:var(--bone); font-family:'Segoe UI',system-ui,sans-serif;
-         background-image: radial-gradient(rgba(232,226,212,0.05) 1.5px, transparent 1.5px); background-size: 44px 44px; }
+  :root { --night:#0A0B0E; --bone:#E8E2D4; --dim:rgba(232,226,212,0.55); --faint:rgba(232,226,212,0.3);
+          --line:rgba(232,226,212,0.1); --coral:#FF4F5E; --teal:#00A896; --yellow:#FFD200; color-scheme:dark; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--night); color:var(--bone);
+         font-family:'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
+         background-image:radial-gradient(rgba(232,226,212,0.05) 1.5px, transparent 1.5px); background-size:44px 44px; }
+  button { font:inherit; }
+  .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:38px; padding:0 16px;
+         border-radius:10px; border:1px solid rgba(232,226,212,0.15); background:rgba(232,226,212,0.04);
+         color:var(--bone); font-size:13px; font-weight:600; cursor:pointer;
+         transition:background .15s, border-color .15s, color .15s; }
+  .btn:hover { background:rgba(232,226,212,0.1); border-color:rgba(232,226,212,0.35); }
+  .btn:active { transform:translateY(1px); }
+  .btn.icon { width:38px; padding:0; font-size:15px; }
+  .btn.gold { border-color:rgba(255,210,0,0.45); color:var(--yellow); letter-spacing:0.08em; }
+  .btn.gold:hover { background:rgba(255,210,0,0.1); border-color:var(--yellow); }
+  .btn.teal { border-color:rgba(0,168,150,0.5); color:var(--teal); }
+  .btn.teal:hover { background:rgba(0,168,150,0.12); border-color:var(--teal); }
+
   #app { display:flex; height:100vh; }
-  #side { width:390px; overflow-y:auto; border-right:1px solid rgba(232,226,212,0.12); padding:14px; }
-  #side h1 { font-size:15px; letter-spacing:0.25em; color:var(--dim); font-weight:600; margin:6px 4px 14px; }
-  .part { font-size:11px; letter-spacing:0.2em; color:var(--coral); margin:14px 4px 6px; text-transform:uppercase; }
-  .ln { padding:7px 10px; border-radius:8px; cursor:pointer; font-size:12.5px; color:var(--dim);
-        display:flex; gap:8px; align-items:baseline; }
-  .ln:hover { background:rgba(232,226,212,0.06); }
-  .ln.cur { background:rgba(0,168,150,0.14); color:var(--bone); outline:1px solid rgba(0,168,150,0.4); }
-  .ln .tick { width:14px; flex:none; color:var(--teal); }
-  .ln .tick.miss { color:rgba(232,226,212,0.2); }
-  #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:40px; position:relative; }
-  #crumb { position:absolute; top:26px; left:44px; font-size:13px; letter-spacing:0.22em; color:var(--dim); }
-  #crumb b { color:var(--bone); font-weight:600; }
-  #text { font-size:30px; line-height:1.55; max-width:900px; text-align:center; font-family:Georgia,serif; }
-  #meta { margin-top:26px; height:22px; font-size:14px; color:var(--dim); font-family:Consolas,monospace; }
+  #side { width:380px; display:flex; flex-direction:column; border-right:1px solid var(--line);
+          background:rgba(255,255,255,0.012); }
+  #sidehead { padding:22px 20px 16px; border-bottom:1px solid var(--line); }
+  #sidehead h1 { font-size:13px; letter-spacing:0.3em; color:var(--dim); font-weight:700; margin:0 0 14px; }
+  #progress { height:4px; border-radius:2px; background:rgba(232,226,212,0.08); overflow:hidden; }
+  #progfill { height:100%; width:0; border-radius:2px; background:var(--teal); transition:width .3s; }
+  #progtext { margin-top:8px; font-size:11.5px; color:var(--faint); font-variant-numeric:tabular-nums; }
+  #list { flex:1; overflow-y:auto; padding:10px; }
+  #list::-webkit-scrollbar { width:8px; }
+  #list::-webkit-scrollbar-thumb { background:rgba(232,226,212,0.12); border-radius:4px; }
+  .part { font-size:10.5px; letter-spacing:0.22em; color:var(--coral); margin:16px 10px 6px; text-transform:uppercase; font-weight:700; }
+  .ln { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px; border-left:2px solid transparent;
+        cursor:pointer; color:var(--dim); font-size:12.5px; line-height:1.35; }
+  .ln:hover { background:rgba(232,226,212,0.05); }
+  .ln.cur { background:rgba(0,168,150,0.1); border-left-color:var(--teal); color:var(--bone); }
+  .ln .num { font-size:10.5px; color:var(--faint); width:20px; flex:none; text-align:right; font-variant-numeric:tabular-nums; }
+  .ln .t { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .ln .tick { flex:none; font-size:11px; color:var(--teal); width:14px; text-align:right; }
+  .ln .tick.miss { color:rgba(232,226,212,0.14); }
+
+  #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; }
+  #crumb { position:absolute; top:24px; left:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim); text-transform:uppercase; }
+  #crumb b { color:var(--bone); }
+  #text { font-size:31px; line-height:1.6; max-width:880px; text-align:center; font-family:Georgia,'Times New Roman',serif; }
+  #meta { margin-top:24px; height:24px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
   #meta .ok { color:var(--teal); } #meta .err { color:var(--coral); }
-  #recbtn { margin-top:34px; width:110px; height:110px; border-radius:50%; border:4px solid var(--coral);
-            background:rgba(255,79,94,0.1); color:var(--coral); font-size:16px; letter-spacing:0.1em;
-            cursor:pointer; transition:all .15s; }
-  #recbtn:hover { background:rgba(255,79,94,0.22); }
-  #recbtn.rec { background:var(--coral); color:#fff; box-shadow:0 0 44px rgba(255,79,94,0.6); animation:pulse 1.2s infinite; }
-  @keyframes pulse { 50% { box-shadow:0 0 70px rgba(255,79,94,0.9);} }
-  #controls { margin-top:26px; display:flex; gap:14px; align-items:center; }
-  button.small { background:none; border:1.5px solid rgba(232,226,212,0.3); color:var(--bone); border-radius:8px;
-                 padding:9px 18px; cursor:pointer; font-size:13px; }
-  button.small:hover { border-color:var(--bone); }
-  #finalize { border-color:var(--yellow); color:var(--yellow); }
-  #bg { position:absolute; bottom:22px; left:44px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
-  #hint { position:absolute; bottom:22px; right:44px; font-size:12px; color:rgba(232,226,212,0.35); }
-  #micpick { position:fixed; inset:0; z-index:10; background:rgba(10,11,14,0.97); display:none; align-items:center; justify-content:center; flex-direction:column; gap:14px; }
-  #micpick button { min-width:420px; }
-  #importer { position:fixed; inset:0; z-index:9; background:rgba(10,11,14,0.97); display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
-  #importer h2 { letter-spacing:.2em; color:var(--dim); font-size:16px; margin:0; }
-  #importer textarea { width:720px; height:300px; background:rgba(232,226,212,0.05); border:1.5px solid rgba(232,226,212,0.25);
-                       border-radius:10px; color:var(--bone); padding:16px; font-size:14px; font-family:Consolas,monospace; outline:none; resize:none; }
-  #importer textarea:focus { border-color:rgba(232,226,212,0.5); }
-  #importer .row { display:flex; gap:14px; }
-  #importer .note { font-size:12.5px; color:rgba(232,226,212,0.4); max-width:680px; text-align:center; line-height:1.7; }
-  #importer.drag textarea { border-color:var(--teal); }
-  audio { height:36px; }
+  #recwrap { margin-top:28px; display:flex; flex-direction:column; align-items:center; gap:10px; }
+  #recbtn { width:92px; height:92px; border-radius:50%; border:3px solid rgba(255,79,94,0.45); background:transparent;
+            display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0;
+            transition:border-color .2s, box-shadow .2s; }
+  #recbtn:hover { border-color:var(--coral); box-shadow:0 0 30px rgba(255,79,94,0.25); }
+  #recbtn .core { width:58px; height:58px; border-radius:50%; background:var(--coral); transition:all .16s ease;
+                  box-shadow:0 0 22px rgba(255,79,94,0.35); }
+  #recbtn.rec { border-color:var(--coral); animation:pulse 1.4s infinite; }
+  #recbtn.rec .core { width:32px; height:32px; border-radius:8px; }
+  @keyframes pulse { 50% { box-shadow:0 0 40px rgba(255,79,94,0.55); } }
+  #rectime { font-size:12px; color:var(--dim); font-family:Consolas,monospace; letter-spacing:0.06em; font-variant-numeric:tabular-nums; }
+  #controls { margin-top:24px; display:flex; gap:10px; align-items:center; }
+  audio { height:38px; border-radius:10px; }
+  #bg { position:absolute; bottom:20px; left:40px; font-size:12px; color:var(--faint); font-family:Consolas,monospace; }
+  #hint { position:absolute; bottom:20px; right:40px; font-size:11.5px; color:var(--faint); }
+  #hint kbd { background:rgba(232,226,212,0.08); border:1px solid rgba(232,226,212,0.15); border-radius:5px; padding:2px 6px; font-family:inherit; font-size:10.5px; }
+
+  #micpick, #importer { position:fixed; inset:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
+    display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
+  #micpick { z-index:10; } #importer { z-index:9; }
+  #micpick h2, #importer h2 { letter-spacing:0.28em; color:var(--dim); font-size:14px; margin:0 0 6px; font-weight:700; }
+  #micpick .btn { min-width:420px; }
+  #importer textarea { width:720px; height:300px; background:rgba(232,226,212,0.04); border:1px solid rgba(232,226,212,0.18);
+    border-radius:14px; color:var(--bone); padding:18px; font-size:13.5px; font-family:Consolas,monospace; outline:none; resize:none;
+    transition:border-color .15s; }
+  #importer textarea:focus, #importer.drag textarea { border-color:var(--teal); }
+  #importer .row { display:flex; gap:12px; }
+  #importer .note { font-size:12.5px; color:var(--faint); max-width:660px; text-align:center; line-height:1.8; }
 </style>
 </head>
 <body>
@@ -479,29 +509,39 @@ const HTML = /* html */ `<!doctype html>
   <textarea id="scripttext" placeholder="# Intro&#10;Welcome to the show. Today we go deep under the hood.&#10;&#10;# Chapter 1&#10;Every big system is built from small parts. Let's look at the first one."></textarea>
   <div class="row">
     <input type="file" id="scriptfile" accept=".txt,.md,.markdown,.json" style="display:none" />
-    <button class="small" onclick="document.getElementById('scriptfile').click()">choose a file</button>
-    <button class="small" id="importbtn" style="border-color:var(--teal);color:var(--teal)">convert and start</button>
-    <button class="small" id="skipbtn">skip, just record</button>
-    <button class="small" id="importclose" style="display:none">close</button>
+    <button class="btn" onclick="document.getElementById('scriptfile').click()">choose a file</button>
+    <button class="btn teal" id="importbtn">convert and start</button>
+    <button class="btn" id="skipbtn">skip, just record</button>
+    <button class="btn" id="importclose" style="display:none">close</button>
   </div>
 </div>
 <div id="app">
-  <div id="side"><h1>VO STUDIO</h1><div id="list"></div></div>
+  <div id="side">
+    <div id="sidehead">
+      <h1>VO STUDIO</h1>
+      <div id="progress"><div id="progfill"></div></div>
+      <div id="progtext"></div>
+    </div>
+    <div id="list"></div>
+  </div>
   <div id="main">
     <div id="crumb"></div>
     <div id="text"></div>
     <div id="meta"></div>
-    <button id="recbtn">REC</button>
+    <div id="recwrap">
+      <button id="recbtn" title="record / stop"><span class="core"></span></button>
+      <div id="rectime"></div>
+    </div>
     <div id="controls">
       <audio id="player" controls></audio>
-      <button class="small" id="prev">← prev</button>
-      <button class="small" id="next">next →</button>
-      <button class="small" id="addline">+ take</button>
-      <button class="small" id="importopen">import</button>
-      <button class="small" id="finalize">FINALIZE</button>
+      <button class="btn icon" id="prev" title="previous line">←</button>
+      <button class="btn icon" id="next" title="next line">→</button>
+      <button class="btn" id="addline">+ take</button>
+      <button class="btn" id="importopen">import</button>
+      <button class="btn gold" id="finalize">FINALIZE</button>
     </div>
     <div id="bg"></div>
-    <div id="hint">space = record/stop · ←/→ = navigate</div>
+    <div id="hint"><kbd>space</kbd> record / stop &nbsp; <kbd>←</kbd><kbd>→</kbd> navigate</div>
   </div>
 </div>
 <script>
@@ -549,24 +589,27 @@ function showMics() {
   const box = $('micpick'); box.style.display = 'flex';
   while (box.children.length > 1) box.removeChild(box.lastChild);
   (S.mics || []).forEach(m => {
-    const b = document.createElement('button'); b.className = 'small'; b.textContent = m;
+    const b = document.createElement('button'); b.className = 'btn'; b.textContent = m;
     b.onclick = async () => { await api('/api/device', {method:'POST', body: JSON.stringify({device: m})}); box.style.display='none'; tick(); };
     box.appendChild(b);
   });
 }
 
 function render() {
+  if (!S.lines.length) return;
   const L = S.lines[cur];
   const done = S.lines.filter(l => l.has).length;
-  $('crumb').innerHTML = '<b>' + L.part + '</b> · line ' + (+L.nn) + ' &nbsp;·&nbsp; overall ' + (cur+1) + '/' + S.lines.length + ' &nbsp;·&nbsp; ' + done + ' recorded';
+  $('crumb').innerHTML = '<b>' + L.part + '</b> &nbsp;·&nbsp; line ' + (cur+1) + ' of ' + S.lines.length;
   $('text').textContent = L.text;
   const rec = S.recording === cur;
   $('recbtn').className = rec ? 'rec' : '';
-  $('recbtn').textContent = rec ? S.recSec.toFixed(1) + 's' : (L.has ? 'RETAKE' : 'REC');
+  $('rectime').textContent = rec ? S.recSec.toFixed(1) + ' s' : (L.has ? 'recorded, press to retake' : 'press to record');
+  $('progfill').style.width = (done / S.lines.length * 100) + '%';
+  $('progtext').textContent = done + ' of ' + S.lines.length + ' lines recorded';
   let meta = '';
   if (L.st === 'cleaning') meta = 'cleaning…';
   else if (L.st && L.st.startsWith('error')) meta = '<span class="err">' + L.st + '</span>';
-  else if (L.has) meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + 's · peak ' + L.info.peak + ' dB' : '') + '</span>';
+  else if (L.has) meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + ' s · peak ' + L.info.peak + ' dB' : '') + '</span>';
   else meta = 'no take yet';
   $('meta').innerHTML = meta;
   $('bg').textContent = [S.pending ? S.pending + ' take(s) cleaning in background' : '', S.finalMsg || ''].filter(Boolean).join('   |   ');
@@ -574,8 +617,9 @@ function render() {
   S.lines.forEach((l, i) => {
     if (l.part !== lastPart) { html += '<div class="part">' + l.part + '</div>'; lastPart = l.part; }
     html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')">' +
-      '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span>' +
-      '<span>' + l.text.slice(0, 46) + (l.text.length > 46 ? '…' : '') + '</span></div>';
+      '<span class="num">' + (i + 1) + '</span>' +
+      '<span class="t">' + l.text + '</span>' +
+      '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
   });
   $('list').innerHTML = html;
 }
