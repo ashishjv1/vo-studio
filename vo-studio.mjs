@@ -106,11 +106,15 @@ const buildLines = (flat) => {
   return flat.map((l) => {
     const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
     counters[part] = (counters[part] ?? 0) + 1;
-    const nn = String(counters[part]).padStart(2, '0');
+    // auto lines (scene recordings) carry their number in the name so their
+    // folders stay stable when earlier entries are deleted
+    const m = l.auto ? String(l.text).match(/_take(\d+)$/) : null;
+    const nn = String(m ? +m[1] : counters[part]).padStart(2, '0');
     return {
       text: l.text,
       part,
       nn,
+      auto: Boolean(l.auto),
       raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`), // pre-versioning layout, migrated on boot
       clean: path.join(TAKES_DIR, part, `${nn}.wav`), // the selected take, used by finalize
       dir: path.join(TAKES_DIR, part, nn), // raw_tK.wav / clean_tK.wav versions
@@ -412,6 +416,7 @@ const server = http.createServer((req, res) => {
           part: l.part,
           nn: l.nn,
           text: l.text,
+          auto: l.auto,
           has: fs.existsSync(l.clean),
           st: status.get(key) ?? null,
           info: doneInfo.get(key) ?? null,
@@ -519,8 +524,16 @@ const server = http.createServer((req, res) => {
       }
       if (!ks.length) {
         fs.rmSync(L.clean, {force: true});
+        fs.rmSync(L.dir, {recursive: true, force: true});
         status.delete(key);
         doneInfo.delete(key);
+        // a scene recording with no takes left disappears from the list
+        if (L.auto) {
+          const flat = lines.filter((x) => x !== L).map((x) => ({part: x.part, text: x.text, ...(x.auto ? {auto: true} : {})}));
+          fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+          lines = buildLines(flat);
+          return json(res, {ok: true, left: 0, removedLine: true});
+        }
       }
       json(res, {ok: true, left: ks.length});
     });
@@ -553,8 +566,12 @@ const server = http.createServer((req, res) => {
         String(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'))
           .replace(/[^\w\- ]/g, '')
           .trim() || 'Scene 1';
-      const flat = lines.map((l) => ({part: l.part, text: l.text}));
-      const n = flat.filter((f) => f.part === part).length + 1;
+      const flat = lines.map((l) => ({part: l.part, text: l.text, ...(l.auto ? {auto: true} : {})}));
+      // next number = highest existing suffix + 1, so names never collide
+      // even after deletions
+      const n =
+        Math.max(0, ...flat.filter((f) => f.part === part).map((f) => +(String(f.text).match(/_take(\d+)$/)?.[1] ?? 0))) + 1;
+      const slug = part.replace(/\s+/g, '').toLowerCase();
       // a new take goes at the end of its scene's block, a new scene at the end
       let at = flat.length;
       for (let i = flat.length - 1; i >= 0; i--) {
@@ -563,7 +580,7 @@ const server = http.createServer((req, res) => {
           break;
         }
       }
-      flat.splice(at, 0, {part, text: `Take ${n}`});
+      flat.splice(at, 0, {part, text: `${slug}_take${n}`, auto: true});
       fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
       lines = buildLines(flat);
       json(res, {ok: true, count: lines.length, idx: at});
@@ -690,6 +707,7 @@ const HTML = /* html */ `<!doctype html>
   #crumb { position:absolute; top:24px; left:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim); text-transform:uppercase; }
   #crumb b { color:var(--bone); }
   #text { font-size:31px; line-height:1.6; max-width:880px; text-align:center; font-family:Georgia,'Times New Roman',serif; }
+  #text.label { font-family:Consolas,monospace; font-size:22px; color:var(--dim); letter-spacing:0.04em; }
   #meta { margin-top:24px; height:24px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
   #meta .ok { color:var(--teal); } #meta .err { color:var(--coral); }
   #recwrap { margin-top:28px; display:flex; flex-direction:column; align-items:center; gap:10px; }
@@ -848,7 +866,9 @@ async function addTake(part) {
 }
 
 function addScene() {
-  const name = prompt('Scene name');
+  const nums = S.lines.map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
+  const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
+  const name = prompt('Scene name', 'Scene ' + next);
   if (name && name.trim()) addTake(name.trim());
 }
 
@@ -866,13 +886,19 @@ function render() {
   if (!S.lines.length) return;
   const L = S.lines[cur];
   const done = S.lines.filter(l => l.has).length;
-  $('crumb').innerHTML = '<b>' + L.part + '</b> &nbsp;·&nbsp; line ' + (cur+1) + ' of ' + S.lines.length;
+  // in-scene position: which entry within the current scene
+  const sceneLines = S.lines.filter(l => l.part === L.part);
+  const posInScene = sceneLines.indexOf(L) + 1;
+  const noun = L.auto ? 'take' : 'line';
+  $('crumb').innerHTML = '<b>' + L.part + '</b> &nbsp;·&nbsp; ' + noun + ' ' + posInScene + ' of ' + sceneLines.length;
   $('text').textContent = L.text;
+  $('text').className = L.auto ? 'label' : '';
   const rec = S.recording === cur;
   $('recbtn').className = rec ? 'rec' : '';
   $('rectime').textContent = rec ? S.recSec.toFixed(1) + ' s' : (L.has ? 'recorded, press to retake' : 'press to record');
   $('progfill').style.width = (done / S.lines.length * 100) + '%';
-  $('progtext').textContent = done + ' of ' + S.lines.length + ' lines recorded';
+  const anyAuto = S.lines.some(l => l.auto);
+  $('progtext').textContent = done + ' of ' + S.lines.length + (anyAuto ? ' recorded' : ' lines recorded');
   let meta = '';
   if (L.st === 'cleaning') meta = 'cleaning…';
   else if (L.st && L.st.startsWith('error')) meta = '<span class="err">' + L.st + '</span>';
@@ -916,6 +942,7 @@ window.delTake = async (e, k) => {
   if (!confirm('Delete take ' + k + '? The raw recording is removed too.')) return;
   const r = await api('/api/deltake', {method:'POST', body: JSON.stringify({idx: cur, k})});
   if (r.error) { alert(r.error); return; }
+  if (r.removedLine) cur = Math.max(0, cur - 1);
   lastFP = '';
   tick();
 };
@@ -928,16 +955,22 @@ function loadAudio() {
 async function toggleRec() {
   if (!S) return;
   if (S.recording != null) {
-    // only move on automatically after the FIRST take of a line;
-    // on a retake, stay put so the new take can be auditioned
-    const firstTake = (S.lines[cur].takes || []).length <= 1;
+    // scripted lines move on after their first take; scene recordings stay
+    // put so the fresh take can be auditioned
+    const L = S.lines[cur];
+    const advance = !L.auto && (L.takes || []).length <= 1;
     await api('/api/stop', {method:'POST'});
     setTimeout(async () => {
       await tick();
-      if (firstTake && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
+      if (advance && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
     }, 600);
   }
-  else { await api('/api/record/' + cur, {method:'POST'}); }
+  else {
+    // in a scene, every recording becomes its own new entry
+    const L = S.lines[cur];
+    if (L && L.auto && (L.takes || []).length) await addTake();
+    await api('/api/record/' + cur, {method:'POST'});
+  }
   tick();
 }
 
