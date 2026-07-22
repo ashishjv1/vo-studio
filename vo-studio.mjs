@@ -999,7 +999,7 @@ $('finalize').onclick = async () => {
   const done = S.lines.filter(l => l.has).length;
   if (!confirm('Finalize exports your voiceover: the selected take of every line is normalized to one ' +
       'loudness (' + S.settings.lufs + ' LUFS across the whole read) and written to out/ as numbered clips ' +
-      'plus a duration manifest.\n\n' + done + ' of ' + S.lines.length + ' lines are recorded. Continue?')) return;
+      'plus a duration manifest.\\n\\n' + done + ' of ' + S.lines.length + ' lines are recorded. Continue?')) return;
   const r = await api('/api/finalize', {method:'POST'});
   if (r.error) alert(r.error);
 };
