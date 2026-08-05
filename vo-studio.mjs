@@ -1504,8 +1504,7 @@ async function addLine(part, text, place) {
 // Adding a line no longer means "append to whichever part I happen to be on".
 // You pick the part and the line lands right after the one you are reading.
 async function addLineHere() {
-  const parts = [];
-  (S.lines || []).forEach(l => { if (!parts.includes(l.part)) parts.push(l.part); });
+  const parts = partsInOrder();
   const here = S.lines.length ? S.lines[cur].part : null;
   const r = await ask('Add narration line', [
     {key: 'text', label: 'narration', type: 'textarea', value: ''},
@@ -1517,24 +1516,33 @@ async function addLineHere() {
 }
 
 // A part name is a label, not a sort key, so a new part cannot find its own
-// place — calling one "Scene 0" does not float it above "Scene 1". Ask where it
-// goes relative to the part being read.
-const AT_END = 'at the end of the script';
+// place — calling one "Scene 0" does not float it above "Scene 1". Parts are
+// contiguous blocks, so the places a new one can go are exactly the gaps
+// between them: N parts give N+1 gaps. Offer all of them.
+const partsInOrder = () => {
+  const parts = [];
+  (S.lines || []).forEach(l => { if (!parts.includes(l.part)) parts.push(l.part); });
+  return parts;
+};
+const shortPart = (s) => (s.length > 34 ? s.slice(0, 33) + '…' : s);
+
 async function addScene() {
   const nums = (S.lines || []).map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
   const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
-  const here = S.lines.length ? S.lines[cur].part : null;
-  const before = 'before ' + here;
-  const after = 'after ' + here;
+  const parts = partsInOrder();
+  // Numbered so two long part names that truncate to the same text still give
+  // distinct options, since the choice comes back as its label.
+  const gaps = parts.map((p, i) =>
+    (i + 1) + '. ' + (i === 0 ? 'at the start, before ' + shortPart(p) : 'between ' + shortPart(parts[i - 1]) + ' and ' + shortPart(p)));
+  if (parts.length) gaps.push((parts.length + 1) + '. at the end, after ' + shortPart(parts[parts.length - 1]));
   const r = await ask('New part', [
     {key: 'part', label: 'part name', value: 'Scene ' + next},
     {key: 'text', label: 'first narration line', type: 'textarea', value: ''},
-    ...(here ? [{key: 'where', label: 'position', type: 'select', options: [AT_END, before, after], value: AT_END}] : []),
+    ...(gaps.length ? [{key: 'where', label: 'position', type: 'select', options: gaps, value: gaps[gaps.length - 1]}] : []),
   ], 'create');
   if (!r || !r.part) return;
-  const place =
-    r.where === before ? {beforePart: here} :
-    r.where === after ? {afterPart: here} : null;
+  const gap = gaps.indexOf(r.where);
+  const place = gap <= 0 ? (parts.length ? {beforePart: parts[0]} : null) : {afterPart: parts[gap - 1]};
   addLine(r.part, r.text, place);
 }
 
