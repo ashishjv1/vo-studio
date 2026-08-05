@@ -739,14 +739,25 @@ const finalize = async () => {
 // people quit, so that has to actually quit.
 const clients = new Set();
 const KEEP_ALIVE = process.argv.includes('--keep-alive');
-// Comfortably longer than the 1s reconnect the stream asks for, so a blip
-// cannot be mistaken for the window closing.
-const IDLE_GRACE_MS = 8000;
+// Two independent signals have to agree that the window is gone, because
+// either one alone gets this wrong. A dropped stream is not proof: proxies,
+// tab discarding and sleep all sever it while the page is alive and well, and
+// killing the server under a live page looks exactly like the app being
+// broken. Silence is not proof either: browsers throttle a hidden tab's timers
+// to about once a minute, so a slow poll is normal. An open stream OR a recent
+// request means somebody is still there.
+const QUIET_MS = 60000;
+let lastRequestAt = Date.now();
 let idleTimer = null;
 
 const tryShutdown = () => {
   idleTimer = null;
   if (KEEP_ALIVE || clients.size) return;
+  const quietFor = Date.now() - lastRequestAt;
+  if (quietFor < QUIET_MS) {
+    idleTimer = setTimeout(tryShutdown, QUIET_MS - quietFor);
+    return;
+  }
   // A tab closed mid-take: keep what was captured instead of dropping it, then
   // wait for the cleaning queue to drain before going.
   if (recIdx != null) stopRec();
@@ -754,7 +765,7 @@ const tryShutdown = () => {
     idleTimer = setTimeout(tryShutdown, 1000);
     return;
   }
-  console.log('studio closed, shutting down.');
+  console.log(`no studio open and quiet for ${Math.round(quietFor / 1000)}s, shutting down.`);
   server.close();
   process.exit(0);
 };
@@ -762,7 +773,7 @@ const tryShutdown = () => {
 const scheduleShutdown = () => {
   if (KEEP_ALIVE || clients.size) return;
   if (idleTimer) clearTimeout(idleTimer);
-  idleTimer = setTimeout(tryShutdown, IDLE_GRACE_MS);
+  idleTimer = setTimeout(tryShutdown, QUIET_MS);
 };
 
 // ---- HTTP ----
@@ -774,6 +785,7 @@ const json = (res, obj, code = 200) => {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const p = url.pathname;
+  lastRequestAt = Date.now();
 
   if (p === '/') {
     res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
@@ -1284,6 +1296,13 @@ const HTML = /* html */ `<!doctype html>
   #modal .btn.danger { border-color:rgba(255,79,94,0.5); color:var(--coral); }
   #modal .btn.danger:hover { background:rgba(255,79,94,0.12); border-color:var(--coral); }
 
+  #offline { position:fixed; inset:0; background:rgba(10,11,14,0.88); backdrop-filter:blur(10px);
+             display:none; align-items:center; justify-content:center; z-index:40; }
+  #offline .obox { display:flex; flex-direction:column; gap:10px; max-width:440px; text-align:center;
+    background:#12141a; border:1px solid rgba(255,79,94,0.5); border-radius:16px; padding:26px 30px;
+    font-size:13.5px; line-height:1.7; color:var(--dim); }
+  #offline b { color:var(--coral); font-size:13px; letter-spacing:0.2em; text-transform:uppercase; }
+
   #toasts { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); z-index:30;
             display:flex; flex-direction:column; gap:8px; align-items:center; pointer-events:none; }
   .toast { background:#12141a; border:1px solid rgba(232,226,212,0.16); border-radius:11px; padding:11px 18px;
@@ -1337,6 +1356,13 @@ const HTML = /* html */ `<!doctype html>
       <button class="btn" id="mcancel">cancel</button>
       <button class="btn teal" id="mok">ok</button>
     </div>
+  </div>
+</div>
+<div id="offline">
+  <div class="obox">
+    <b>Lost the studio</b>
+    The VO Studio server is not responding, so nothing on this page will do anything.
+    Start it again and reload.
   </div>
 </div>
 <div id="toasts"></div>
@@ -1483,11 +1509,21 @@ function setImporter(show, dismissible) {
 // after a blip, so a dropped connection is not treated as the window closing.
 const alive = new EventSource('/api/alive');
 
+let offline = false;
+function setOffline(down) {
+  if (down === offline) return;
+  offline = down;
+  $('offline').style.display = down ? 'flex' : 'none';
+}
+
 async function tick() {
   try {
     S = await api('/api/state');
+    setOffline(false);
   } catch {
-    // the server has gone; stop rather than spraying the console every 800ms
+    // Say so. Freezing in place while quietly swallowing the error makes a
+    // stopped server look like a broken feature.
+    setOffline(true);
     return;
   }
   renderProjects();
