@@ -3,6 +3,7 @@ projects/
 takes/
 out/
 final/
+backups/
 .vo-tmp/
 .vo-studio.json
 script.json

@@ -24,6 +24,7 @@ import {fileURLToPath} from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = process.cwd();
+const APP_VERSION = '2.0.0';
 
 const arg = (name, dflt) => {
   const i = process.argv.indexOf(name);
@@ -34,6 +35,7 @@ const CFG = path.join(WORK, '.vo-studio.json');
 const TMP_DIR = path.join(WORK, '.vo-tmp');
 const PROJECTS_DIR = path.join(WORK, 'projects');
 const slugProject = (s) => String(s).replace(/[^\w\- ]/g, '').trim() || 'project';
+const slugPart = (s) => String(s ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
 
 // each project is a folder under projects/ with its own script + takes + out.
 // these are reassigned by loadProject() when the active project changes.
@@ -46,6 +48,12 @@ const setProjectPaths = (name) => {
   TAKES_DIR = path.join(ROOT, 'takes');
   OUT_DIR = path.join(ROOT, 'final');
   SEL_FILE = path.join(TAKES_DIR, '.selected.json');
+};
+const writeJsonAtomic = (file, value) => {
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  fs.renameSync(tmp, file);
 };
 const listProjects = () => {
   if (!fs.existsSync(PROJECTS_DIR)) return [];
@@ -124,30 +132,41 @@ let lines = [];
 const buildLines = (flat) => {
   const counters = {};
   return flat.map((l) => {
-    const part = String(l.part ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
+    const part = slugPart(l.part);
     counters[part] = (counters[part] ?? 0) + 1;
-    // auto lines (scene recordings) keep a stable number that owns the folder,
-    // separate from the display label, so renaming never moves files. Older
-    // saves stored the number only in the "scene1_takeN" text — fall back to it.
+    // Every line keeps a stable storage address. Display parts and ordering may
+    // change across script revisions without moving or disconnecting a take.
+    // Older saves only had stable numbers for auto lines, so their current
+    // position is the backwards-compatible fallback on first load.
     const parsed = l.auto ? String(l.text).match(/_take(\d+)$/)?.[1] : null;
-    const num = l.n ?? (parsed ? +parsed : counters[part]);
+    const supplied = Number(l.n);
+    const num = Number.isInteger(supplied) && supplied > 0 ? supplied : (parsed ? +parsed : counters[part]);
+    const takePart = slugPart(l.takePart ?? part);
     const nn = String(num).padStart(2, '0');
     return {
       text: l.text,
       part,
+      takePart,
       nn,
       n: num,
       auto: Boolean(l.auto),
-      raw: path.join(TAKES_DIR, part, 'raw', `${nn}.wav`), // pre-versioning layout, migrated on boot
-      clean: path.join(TAKES_DIR, part, `${nn}.wav`), // the selected take, used by finalize
-      dir: path.join(TAKES_DIR, part, nn), // raw_tK.wav / clean_tK.wav versions
+      raw: path.join(TAKES_DIR, takePart, 'raw', `${nn}.wav`), // pre-versioning layout, migrated on boot
+      clean: path.join(TAKES_DIR, takePart, `${nn}.wav`), // the selected take, used by finalize
+      dir: path.join(TAKES_DIR, takePart, nn), // raw_tK.wav / clean_tK.wav versions
     };
   });
 };
 
-// serialize the live lines back to script.json form, preserving the stable
-// take number and label for scene recordings
-const toFlat = (ls) => ls.map((l) => (l.auto ? {part: l.part, text: l.text, n: l.n, auto: true} : {part: l.part, text: l.text}));
+// Persist the storage address for every line. takePart is omitted when it is
+// identical to the visible part to keep script.json readable.
+const toFlat = (ls) =>
+  ls.map((l) => ({
+    part: l.part,
+    text: l.text,
+    n: l.n,
+    ...(l.takePart !== l.part ? {takePart: l.takePart} : {}),
+    ...(l.auto ? {auto: true} : {}),
+  }));
 
 const loadScriptFile = () => {
   if (!fs.existsSync(SCRIPT_FILE)) return;
@@ -156,15 +175,40 @@ const loadScriptFile = () => {
   if (flat.length) lines = buildLines(flat);
 };
 
-// plain text / markdown to lines. Heading-ish lines name the part, everything
-// else is split into sentences so each take stays one sentence.
+const sentenceSegmenter =
+  typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('en', {granularity: 'sentence'}) : null;
+const splitSentences = (line) => {
+  if (sentenceSegmenter) return [...sentenceSegmenter.segment(line)].map((s) => s.segment.trim()).filter(Boolean);
+  return (line.match(/[^.!?…]+[.!?…]+["')\]]*\s*|[^.!?…]+$/g) ?? [line]).map((s) => s.trim()).filter(Boolean);
+};
+
+// Plain text / markdown to lines. In generated production scripts, only
+// "PART N" sections are narration: preambles, Shorts, sourcing and production
+// notes are deliberately ignored. Other documents retain the original generic
+// heading behavior. Sentences are segmented without breaking decimals/model
+// names such as GPT-5.6.
 const parseScriptText = (text) => {
   const flat = [];
   let part = 'Script';
-  for (const rawLine of text.split(/\r?\n/)) {
+  const source = text.split(/\r?\n/);
+  const hasPartSections = source.some((l) => /^#{1,6}\s+PART\s+\d+\b/i.test(l.trim()));
+  let insideParts = !hasPartSections;
+  for (const rawLine of source) {
     let line = rawLine.trim();
     if (!line) continue;
+    if (hasPartSections && insideParts && /^-{3,}$/.test(line)) break;
     const md = line.match(/^#{1,6}\s+(.+)$/);
+    const partHeading = line.match(/^#{1,6}\s+(PART\s+\d+\b.*)$/i);
+    if (hasPartSections && md) {
+      if (partHeading) {
+        insideParts = true;
+        part = partHeading[1].trim();
+        continue;
+      }
+      if (insideParts) break;
+      continue;
+    }
+    if (!insideParts) continue;
     const label = line.match(/^(?:part|chapter|section|scene|act)\s*[\dIVX]*\s*[:.\-–]?\s*(.*)$/i);
     const caps = line.length <= 42 && !/[.!?]$/.test(line) && line === line.toUpperCase() && /[A-Z]/.test(line);
     if (md) {
@@ -182,11 +226,10 @@ const parseScriptText = (text) => {
       continue;
     }
     line = line.replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '');
-    const sentences = line.match(/[^.!?…]+[.!?…]+["')\]]*\s*|[^.!?…]+$/g) ?? [line];
-    for (const s of sentences) {
-      const t = s.trim();
-      if (t) flat.push({part, text: t});
-    }
+    // Generated VO markdown appends short-build markers in backticks. They are
+    // production metadata, never spoken narration.
+    line = line.replace(/\s+`(?:\[[^`]*\]|\|)`\s*$/, '').trim();
+    for (const t of splitSentences(line)) flat.push({part, text: t});
   }
   return flat;
 };
@@ -196,10 +239,10 @@ const parseScriptText = (text) => {
 // clean_tK.wav after processing. The selected take is copied to the
 // canonical NN.wav that finalize uses. Nothing is ever overwritten.
 let selected = {};
-const selKey = (L) => `${L.part}/${L.nn}`;
+const selKey = (L) => `${L.takePart}/${L.nn}`;
 const saveSel = () => {
   fs.mkdirSync(TAKES_DIR, {recursive: true});
-  fs.writeFileSync(SEL_FILE, JSON.stringify(selected, null, 2));
+  writeJsonAtomic(SEL_FILE, selected);
 };
 const rawTake = (L, k) => path.join(L.dir, `raw_t${k}.wav`);
 const cleanTake = (L, k) => path.join(L.dir, `clean_t${k}.wav`);
@@ -211,6 +254,217 @@ const takesOf = (L) => {
     if (m) ks.add(+m[1]);
   }
   return [...ks].sort((a, b) => a - b);
+};
+
+const hasRecording = (L) =>
+  fs.existsSync(L.clean) || fs.existsSync(L.raw) || takesOf(L).length > 0;
+
+const normText = (s) =>
+  String(s)
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+
+const backupProjectState = (reason) => {
+  if (!fs.existsSync(SCRIPT_FILE)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safeReason = String(reason).replace(/[^\w-]+/g, '-').replace(/^-|-$/g, '') || 'change';
+  const dir = path.join(ROOT, 'history');
+  fs.mkdirSync(dir, {recursive: true});
+  const scriptBackup = path.join(dir, `${stamp}-${safeReason}-script.json`);
+  fs.copyFileSync(SCRIPT_FILE, scriptBackup);
+  if (fs.existsSync(SEL_FILE)) {
+    fs.copyFileSync(SEL_FILE, path.join(dir, `${stamp}-${safeReason}-selected.json`));
+  }
+  return scriptBackup;
+};
+
+const occupiedSlots = () => {
+  const out = new Map();
+  const add = (part, n) => {
+    if (!Number.isInteger(n) || n < 1) return;
+    if (!out.has(part)) out.set(part, new Set());
+    out.get(part).add(n);
+  };
+  for (const L of lines) add(L.takePart, L.n);
+  if (fs.existsSync(TAKES_DIR)) {
+    for (const d of fs.readdirSync(TAKES_DIR, {withFileTypes: true}).filter((x) => x.isDirectory())) {
+      const part = slugPart(d.name);
+      const dir = path.join(TAKES_DIR, d.name);
+      for (const f of fs.readdirSync(dir, {withFileTypes: true})) {
+        if (f.isDirectory() && /^\d+$/.test(f.name)) add(part, Number(f.name));
+        const m = f.isFile() ? f.name.match(/^(\d+)\.wav$/i) : null;
+        if (m) add(part, Number(m[1]));
+      }
+    }
+  }
+  return out;
+};
+
+// Merge a revised script onto the current project by normalized text. Storage
+// addresses are inherited from matching lines even when parts are renamed or
+// reordered. New narration receives a fresh, never-before-used slot. Removed
+// lines become harmless orphans: their WAVs remain on disk and the automatic
+// history copy can restore the prior script in one step.
+const reconcileImport = (incoming) => {
+  const old = lines.map((L, i) => ({L, i, recorded: hasRecording(L)}));
+  const prepared = incoming.map((x) => ({...x}));
+  const exactIncoming = new Set(prepared.map((x) => normText(x.text)));
+  const exactOld = new Set(old.map((x) => normText(x.L.text)));
+  const forcedOld = new Set();
+
+  // Preserve an existing recorded boundary when the revised document merely
+  // split one old line into several sentences (or joined several old lines).
+  // This is especially important for legacy projects created by the older
+  // decimal-breaking sentence parser.
+  for (const item of old.filter((x) => x.recorded && !exactIncoming.has(normText(x.L.text)))) {
+    const want = normText(item.L.text);
+    let found = false;
+    for (let i = 0; i < prepared.length && !found; i++) {
+      if (prepared[i].__inherit || exactOld.has(normText(prepared[i].text))) continue;
+      let acc = '';
+      for (let len = 1; len <= 6 && i + len <= prepared.length; len++) {
+        const slice = prepared.slice(i, i + len);
+        if (slice.some((x) => x.__inherit || x.part !== slice[0].part)) break;
+        acc += normText(slice[len - 1].text);
+        if (len > 1 && acc === want) {
+          prepared.splice(i, len, {
+            ...slice[0],
+            text: slice.map((x) => String(x.text).trim()).join(' '),
+            __inherit: item,
+          });
+          forcedOld.add(item.i);
+          found = true;
+          break;
+        }
+        if (!want.startsWith(acc)) break;
+      }
+    }
+  }
+
+  for (let i = 0; i < prepared.length; i++) {
+    const raw = prepared[i];
+    if (raw.__inherit || exactOld.has(normText(raw.text))) continue;
+    const want = normText(raw.text);
+    let found = false;
+    for (let oi = 0; oi < old.length && !found; oi++) {
+      let acc = '';
+      for (let len = 1; len <= 6 && oi + len <= old.length; len++) {
+        const slice = old.slice(oi, oi + len);
+        if (
+          slice.some(
+            (x) =>
+              !x.recorded ||
+              forcedOld.has(x.i) ||
+              exactIncoming.has(normText(x.L.text)) ||
+              x.L.part !== slice[0].L.part
+          )
+        ) break;
+        acc += normText(slice[len - 1].L.text);
+        if (len > 1 && acc === want) {
+          prepared.splice(
+            i,
+            1,
+            ...slice.map((x) => ({part: raw.part, text: x.L.text, auto: x.L.auto, __inherit: x}))
+          );
+          slice.forEach((x) => forcedOld.add(x.i));
+          i += slice.length - 1;
+          found = true;
+          break;
+        }
+        if (!want.startsWith(acc)) break;
+      }
+    }
+  }
+
+  const pools = new Map();
+  for (const item of old) {
+    const key = normText(item.L.text);
+    if (!pools.has(key)) pools.set(key, []);
+    pools.get(key).push(item);
+  }
+
+  const occupied = occupiedSlots();
+  const claimed = new Set();
+  const nextFree = (part) => {
+    const p = slugPart(part);
+    if (!occupied.has(p)) occupied.set(p, new Set());
+    const used = occupied.get(p);
+    let n = 1;
+    while (used.has(n)) n++;
+    used.add(n);
+    return n;
+  };
+
+  let preserved = 0;
+  let preservedRecorded = 0;
+  let created = 0;
+  const merged = prepared.map((raw, newIndex) => {
+    const part = slugPart(raw.part);
+    if (raw.__inherit) {
+      const hit = raw.__inherit;
+      claimed.add(hit.i);
+      preserved++;
+      if (hit.recorded) preservedRecorded++;
+      return {
+        part,
+        text: String(raw.text).trim(),
+        n: hit.L.n,
+        ...(hit.L.takePart !== part ? {takePart: hit.L.takePart} : {}),
+        ...((raw.auto || hit.L.auto) ? {auto: true} : {}),
+      };
+    }
+    const key = normText(raw.text);
+    const candidates = (pools.get(key) ?? []).filter((x) => !claimed.has(x.i));
+    candidates.sort((a, b) => {
+      const aPart = a.L.part === part ? 1 : 0;
+      const bPart = b.L.part === part ? 1 : 0;
+      return bPart - aPart || Number(b.recorded) - Number(a.recorded) || Math.abs(a.i - newIndex) - Math.abs(b.i - newIndex);
+    });
+    const hit = candidates[0];
+    if (hit) {
+      claimed.add(hit.i);
+      preserved++;
+      if (hit.recorded) preservedRecorded++;
+      return {
+        part,
+        text: String(raw.text).trim(),
+        n: hit.L.n,
+        ...(hit.L.takePart !== part ? {takePart: hit.L.takePart} : {}),
+        ...((raw.auto || hit.L.auto) ? {auto: true} : {}),
+      };
+    }
+
+    const explicitN = Number(raw.n);
+    const explicitPart = slugPart(raw.takePart ?? part);
+    const canUseExplicit =
+      Number.isInteger(explicitN) && explicitN > 0 && !(occupied.get(explicitPart)?.has(explicitN));
+    const n = canUseExplicit ? explicitN : nextFree(part);
+    if (canUseExplicit) {
+      if (!occupied.has(explicitPart)) occupied.set(explicitPart, new Set());
+      occupied.get(explicitPart).add(n);
+    }
+    created++;
+    return {
+      part,
+      text: String(raw.text).trim(),
+      n,
+      ...(explicitPart !== part ? {takePart: explicitPart} : {}),
+      ...(raw.auto ? {auto: true} : {}),
+    };
+  });
+
+  const removed = old.filter((x) => !claimed.has(x.i));
+  return {
+    flat: merged,
+    stats: {
+      preserved,
+      preservedRecorded,
+      created,
+      removed: removed.length,
+      removedRecorded: removed.filter((x) => x.recorded).length,
+    },
+  };
 };
 const durCache = new Map();
 
@@ -313,7 +567,7 @@ const saveCfg = () => {
   const c = loadCfg();
   c.device = device;
   c.settings = settings;
-  fs.writeFileSync(CFG, JSON.stringify(c, null, 2));
+  writeJsonAtomic(CFG, c);
 };
 let recIdx = null;
 let recProc = null;
@@ -372,36 +626,58 @@ const queueClean = (L, k) => {
 const startRec = (idx) => {
   if (recProc || finalizing) return false;
   const L = lines[idx];
+  if (!L) return false;
   const ks = takesOf(L);
   const k = ks.length ? ks[ks.length - 1] + 1 : 1;
   fs.mkdirSync(L.dir, {recursive: true});
   recIdx = idx;
   recStart = Date.now();
   const out = rawTake(L, k);
-  recProc = spawn(
+  const proc = spawn(
     'ffmpeg',
     ['-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`, '-ar', '48000', '-ac', '1', out],
     {stdio: ['pipe', 'ignore', 'pipe']}
   );
+  recProc = proc;
   let err = '';
-  recProc.stderr.on('data', (d) => (err += d));
-  recProc.on('close', () => {
-    const idxDone = recIdx;
-    recProc = null;
-    recIdx = null;
-    if (idxDone == null) return;
-    if (fs.existsSync(out) && ffprobeDuration(out) > 0.3) {
+  let finished = false;
+  proc.stderr.on('data', (d) => (err += d));
+  const finishCapture = (spawnError = null) => {
+    if (finished) return;
+    finished = true;
+    if (recProc === proc) recProc = null;
+    if (recIdx === idx) recIdx = null;
+    const duration = fs.existsSync(out) ? ffprobeDuration(out) : 0;
+    if (!spawnError && Number.isFinite(duration) && duration > 0.3) {
       queueClean(L, k);
     } else {
       fs.rmSync(out, {force: true});
-      status.set(selKey(L), `error: capture failed. ${err.slice(-160)}`);
+      const detail = String(spawnError?.message ?? err)
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(-2)
+        .join(' ')
+        .slice(-260);
+      status.set(selKey(L), `error: capture failed${detail ? ` — ${detail}` : ''}`);
     }
-  });
+  };
+  proc.on('error', (e) => finishCapture(e));
+  proc.on('close', () => finishCapture());
   return true;
 };
 
 const stopRec = () => {
-  if (recProc) recProc.stdin.write('q');
+  if (!recProc) return false;
+  try {
+    if (recProc.stdin?.writable) recProc.stdin.write('q');
+    else recProc.kill('SIGINT');
+    return true;
+  } catch (e) {
+    const L = recIdx == null ? null : lines[recIdx];
+    if (L) status.set(selKey(L), `error: could not stop recorder — ${e.message}`);
+    return false;
+  }
 };
 
 const finalize = async () => {
@@ -457,8 +733,13 @@ const server = http.createServer((req, res) => {
     return res.end(HTML);
   }
 
+  if (p === '/api/health') {
+    return json(res, {ok: true, version: APP_VERSION, pid: process.pid, work: WORK, project: PROJECT});
+  }
+
   if (p === '/api/state') {
     return json(res, {
+      version: APP_VERSION,
       device,
       mics: device ? undefined : listMics(),
       df: Boolean(DF_EXE),
@@ -495,6 +776,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/api/import' && req.method === 'POST') {
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
@@ -507,14 +789,21 @@ const server = http.createServer((req, res) => {
         } catch {
           flat = parseScriptText(text);
         }
-        if (!flat.length) return json(res, {error: 'no lines found in that text'}, 400);
-        fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
-        lines = buildLines(flat);
+        if (!flat.length) return json(res, {error: 'no narration lines found in that text'}, 400);
+        const backup = backupProjectState('before-import');
+        const merged = reconcileImport(flat);
+        writeJsonAtomic(SCRIPT_FILE, merged.flat);
+        lines = buildLines(merged.flat);
         status.clear();
         doneInfo.clear();
         latestJob.clear();
         durCache.clear();
-        json(res, {ok: true, count: flat.length});
+        json(res, {
+          ok: true,
+          count: merged.flat.length,
+          ...merged.stats,
+          backup: backup ? path.relative(ROOT, backup) : null,
+        });
       } catch (e) {
         json(res, {error: e.message}, 400);
       }
@@ -558,6 +847,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/api/rename' && req.method === 'POST') {
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
@@ -567,14 +857,14 @@ const server = http.createServer((req, res) => {
       const name = String(text ?? '').trim();
       if (!name) return json(res, {error: 'name cannot be empty'}, 400);
       L.text = name; // label only — the folder stays keyed by L.n
-      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(toFlat(lines), null, 2));
+      writeJsonAtomic(SCRIPT_FILE, toFlat(lines));
       json(res, {ok: true});
     });
     return;
   }
 
   if (p === '/api/deltake' && req.method === 'POST') {
-    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
@@ -608,7 +898,7 @@ const server = http.createServer((req, res) => {
         // a scene recording with no takes left disappears from the list
         if (L.auto) {
           const flat = toFlat(lines.filter((x) => x !== L));
-          fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+          writeJsonAtomic(SCRIPT_FILE, flat);
           lines = buildLines(flat);
           return json(res, {ok: true, left: 0, removedLine: true});
         }
@@ -630,14 +920,14 @@ const server = http.createServer((req, res) => {
       loadProject(clean);
       const c = loadCfg();
       c.activeProject = clean;
-      fs.writeFileSync(CFG, JSON.stringify(c, null, 2));
+      writeJsonAtomic(CFG, c);
       json(res, {ok: true, project: clean});
     });
     return;
   }
 
   if (p === '/api/delline' && req.method === 'POST') {
-    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
@@ -655,7 +945,7 @@ const server = http.createServer((req, res) => {
       doneInfo.delete(key);
       latestJob.delete(key);
       const flat = toFlat(lines.filter((x) => x !== L));
-      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+      writeJsonAtomic(SCRIPT_FILE, flat);
       lines = buildLines(flat);
       json(res, {ok: true, count: lines.length});
     });
@@ -679,21 +969,18 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/api/addline' && req.method === 'POST') {
-    if (finalizing) return json(res, {error: 'finalizing, try again in a moment'}, 409);
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       const req_ = body ? JSON.parse(body) : {};
-      const part =
-        String(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'))
-          .replace(/[^\w\- ]/g, '')
-          .trim() || 'Scene 1';
+      const part = slugPart(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'));
       const flat = toFlat(lines);
-      // next number = highest existing number in this scene + 1, so folders
-      // never collide even after deletions
-      const n = Math.max(0, ...lines.filter((l) => l.part === part).map((l) => l.n ?? 0)) + 1;
-      const slug = part.replace(/\s+/g, '').toLowerCase();
-      // a new take goes at the end of its scene's block, a new scene at the end
+      const used = occupiedSlots().get(part) ?? new Set();
+      let n = 1;
+      while (used.has(n)) n++;
+      const text = String(req_.text ?? '').trim() || `New narration line ${n}`;
+      // A new line goes at the end of its visible part; a new part goes at the end.
       let at = flat.length;
       for (let i = flat.length - 1; i >= 0; i--) {
         if (flat[i].part === part) {
@@ -701,8 +988,8 @@ const server = http.createServer((req, res) => {
           break;
         }
       }
-      flat.splice(at, 0, {part, text: `${slug}_take${n}`, n, auto: true});
-      fs.writeFileSync(SCRIPT_FILE, JSON.stringify(flat, null, 2));
+      flat.splice(at, 0, {part, text, n, auto: true});
+      writeJsonAtomic(SCRIPT_FILE, flat);
       lines = buildLines(flat);
       json(res, {ok: true, count: lines.length, idx: at});
     });
@@ -725,12 +1012,12 @@ const server = http.createServer((req, res) => {
     if (!device) return json(res, {error: 'pick a microphone first'}, 400);
     if (!lines[Number(mRec[1])]) return json(res, {error: 'no such line'}, 400);
     const ok = startRec(Number(mRec[1]));
-    return json(res, ok ? {ok: true} : {error: 'already recording or finalizing'}, ok ? 200 : 409);
+    return json(res, ok ? {ok: true} : {error: 'recorder is already busy or finalizing'}, ok ? 200 : 409);
   }
 
   if (p === '/api/stop' && req.method === 'POST') {
-    stopRec();
-    return json(res, {ok: true});
+    const ok = stopRec();
+    return json(res, ok ? {ok: true} : {error: 'the recorder was not running'}, ok ? 200 : 409);
   }
 
   if (p === '/api/finalize' && req.method === 'POST') {
@@ -909,7 +1196,7 @@ const HTML = /* html */ `<!doctype html>
   <h2>LOAD YOUR SCRIPT</h2>
   <div class="note">Paste your voiceover script below, or drop a .txt or .md file anywhere on this window.
     Headings like "# Intro", "Chapter 2" or "OUTRO" become parts; everything else is split into one take per sentence.
-    The converted script is saved next to the app so you only do this once.
+    Importing a revision preserves matching recordings and creates a timestamped backup.
     No script handy? Skip and just record; takes are numbered as you go.</div>
   <textarea id="scripttext" placeholder="# Intro&#10;Welcome to the show. Today we go deep under the hood.&#10;&#10;# Chapter 1&#10;Every big system is built from small parts. Let's look at the first one."></textarea>
   <div class="row">
@@ -946,9 +1233,10 @@ const HTML = /* html */ `<!doctype html>
       <audio id="player" controls></audio>
       <button class="btn icon" id="prev" title="previous line">←</button>
       <button class="btn icon" id="next" title="next line">→</button>
-      <button class="btn" id="addline" title="add another take slot to the current scene">+ take</button>
+      <button class="btn" id="addline" title="add a narration line to the current part">+ line</button>
       <button class="btn" id="addscene" title="start a new named scene">+ scene</button>
       <button class="btn" id="importopen">import</button>
+      <button class="btn" id="micbtn" title="change microphone">microphone</button>
       <button class="btn" id="settingsbtn">settings</button>
       <button class="btn gold" id="finalize" title="normalize the selected take of every line to one loudness and export the finished clips + manifest to final/">FINALIZE</button>
     </div>
@@ -1002,15 +1290,26 @@ function renderList() {
 
 async function doImport(text) {
   if (!text || !text.trim()) return;
+  if (S && S.lines.length && !confirm('Merge this revision into the current project?\n\nMatching recordings will be preserved by text. New or edited narration will remain unrecorded. A script backup is created automatically.')) return;
   const r = await api('/api/import', {method:'POST', body: JSON.stringify({text})});
   if (r.error) { alert(r.error); return; }
+  alert(
+    'Script revision merged.\n\n' +
+    r.preservedRecorded + ' recorded lines preserved\n' +
+    r.created + ' new or edited lines to record\n' +
+    r.removedRecorded + ' recorded lines no longer in the script (WAVs kept)\n\n' +
+    (r.backup ? 'Backup: ' + r.backup : 'No previous script needed backing up.')
+  );
   importOpen = false;
   curInit = false;
   tick();
 }
 
-async function addTake(part) {
-  const body = part ? {part} : (S && S.lines.length ? {part: S.lines[cur].part} : {});
+async function addLine(part, text) {
+  const body = {
+    ...(part ? {part} : (S && S.lines.length ? {part: S.lines[cur].part} : {})),
+    ...(text ? {text} : {}),
+  };
   const r = await api('/api/addline', {method:'POST', body: JSON.stringify(body)});
   if (r.error) { alert(r.error); return; }
   S = await api('/api/state');
@@ -1021,11 +1320,18 @@ async function addTake(part) {
   loadAudio();
 }
 
+function addLineHere() {
+  const text = prompt('New narration line');
+  if (text && text.trim()) addLine(null, text.trim());
+}
+
 function addScene() {
   const nums = S.lines.map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
   const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
   const name = prompt('Scene name', 'Scene ' + next);
-  if (name && name.trim()) addTake(name.trim());
+  if (!name || !name.trim()) return;
+  const text = prompt('First narration line');
+  if (text && text.trim()) addLine(name.trim(), text.trim());
 }
 
 function showMics() {
@@ -1132,17 +1438,18 @@ async function toggleRec() {
     // put so the fresh take can be auditioned
     const L = S.lines[cur];
     const advance = !L.auto && (L.takes || []).length <= 1;
-    await api('/api/stop', {method:'POST'});
+    const stopped = await api('/api/stop', {method:'POST'});
+    if (stopped.error) { alert(stopped.error); await tick(); return; }
     setTimeout(async () => {
       await tick();
       if (advance && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
     }, 600);
   }
   else {
-    // in a scene, every recording becomes its own new entry
-    const L = S.lines[cur];
-    if (L && L.auto && (L.takes || []).length) await addTake();
-    await api('/api/record/' + cur, {method:'POST'});
+    // Retakes are versions of this same line. New narration is only created by
+    // the explicit + line control, never as a side effect of pressing Record.
+    const started = await api('/api/record/' + cur, {method:'POST'});
+    if (started.error) { alert(started.error); await tick(); return; }
   }
   tick();
 }
@@ -1180,12 +1487,18 @@ async function saveSettings(reclean) {
 }
 
 $('settingsbtn').onclick = openSettings;
+$('micbtn').onclick = async () => {
+  const r = await api('/api/device', {method:'POST', body: JSON.stringify({device: null})});
+  if (r.error) { alert(r.error); return; }
+  S = await api('/api/state');
+  showMics();
+};
 $('ssave').onclick = () => saveSettings(false);
 $('sreclean').onclick = () => saveSettings(true);
 $('sclose').onclick = () => { $('settings').style.display = 'none'; };
 $('importbtn').onclick = () => doImport($('scripttext').value);
-$('skipbtn').onclick = () => addTake('Scene 1');
-$('addline').onclick = () => addTake();
+$('skipbtn').onclick = () => addScene();
+$('addline').onclick = addLineHere;
 $('addscene').onclick = addScene;
 $('importopen').onclick = () => { importOpen = true; setImporter(true, true); };
 $('importclose').onclick = () => { importOpen = false; setImporter(false, true); };
@@ -1196,7 +1509,9 @@ document.addEventListener('drop', (e) => {
   e.preventDefault();
   $('importer').classList.remove('drag');
   const f = e.dataTransfer.files[0];
-  if (f) f.text().then(doImport);
+  if (!f) return;
+  if (!/\.(?:txt|md|markdown|json)$/i.test(f.name)) { alert('Choose a .txt, .md, .markdown or .json script file.'); return; }
+  f.text().then(doImport);
 });
 async function switchProject(name, create) {
   const r = await api('/api/project', {method:'POST', body: JSON.stringify({name, create: !!create})});
@@ -1235,20 +1550,25 @@ setInterval(tick, 800);
 
 // ---- boot ----
 fs.rmSync(TMP_DIR, {recursive: true, force: true});
-// if the port is taken (a stale instance, another app), walk up to the next free one
-const boot = (port, tries) => {
+// One work directory must have one server. The old behavior silently walked to
+// 4322, 4323, ... and allowed several stale processes to overwrite the same
+// script.json. A busy port now means "use the already-open studio".
+const boot = (port) => {
+  const url = `http://localhost:${port}`;
   server.once('error', (e) => {
-    if (e.code === 'EADDRINUSE' && tries > 0) {
-      console.log(`port ${port} is busy, trying ${port + 1}`);
-      boot(port + 1, tries - 1);
-    } else {
-      console.error(e.message);
-      process.exit(1);
+    if (e.code === 'EADDRINUSE') {
+      console.error(`VO Studio is already running at ${url}. A second instance was not started.`);
+      if (!process.argv.includes('--no-open')) {
+        spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], {stdio: 'ignore', detached: true});
+      }
+      process.exitCode = 0;
+      return;
     }
+    console.error(e.message);
+    process.exitCode = 1;
   });
   server.listen(port, () => {
-    const url = `http://localhost:${port}`;
-    console.log(`VO Studio → ${url}`);
+    console.log(`VO Studio ${APP_VERSION} → ${url}`);
     if (lines.length) console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
     else console.log('no script.json yet, paste or drop your script in the browser window');
     console.log(`denoise: DeepFilterNet (${DF_EXE})`);
@@ -1276,6 +1596,6 @@ const main = async () => {
   const active = forced ? slugProject(forced) : loadCfg().activeProject ?? (listProjects()[0] || 'default');
   loadProject(active);
   console.log(`project: ${active}`);
-  boot(PORT, 20);
+  boot(PORT);
 };
 main();

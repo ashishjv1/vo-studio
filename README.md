@@ -14,6 +14,8 @@ When every line has a take, press Finalize. It measures loudness across the enti
 
 The raw captures are never touched. If you ever want to reprocess with different settings, they're all still there.
 
+Script revisions are safe. Importing a revised Markdown, text, or JSON script merges it into the current project by normalized narration text. Matching lines retain their permanent recording addresses even if a section is renamed, reordered, or given a new number. New or edited lines are left unrecorded. Lines removed from the script become recoverable orphans; their WAV files are not deleted. Every import first writes a timestamped copy under `projects/<name>/history/`.
+
 ## The cleaning chain
 
 Per take, in order:
@@ -55,9 +57,13 @@ Chapter 1
 Every big system is built from small parts. Let's look at the first one.
 ```
 
-Headings (`# Intro`, `Chapter 2`, `OUTRO`) become parts, and paragraphs are split into one take per sentence. The converted script is saved as `script.json` next to the app, so you only do this once per project. If you'd rather manage the file yourself, `script.json` is a plain list of `{"part", "text"}` entries (see `script.example.json`) and you can edit it directly.
+Headings (`# Intro`, `Chapter 2`, `OUTRO`) become parts, and paragraphs are split into one take per sentence with decimal-aware sentence segmentation. Generated production scripts whose headings begin with `PART N` import only those narration sections; preambles, Shorts tables, sourcing, and production notes are ignored. Re-import the file whenever the narration changes—the merge preserves the recordings that still match.
 
-After the script loads you pick a microphone once (it's remembered), and you read. Close it any time; on relaunch it puts you back on the first unrecorded line.
+If you'd rather manage the file yourself, `script.json` is a plain list of entries (see `script.example.json`). VO Studio adds `n` and, when a visible section has moved, `takePart`. Those fields are the stable recording address and should be retained.
+
+After the script loads you pick a microphone once (it's remembered), and you read. Use the **microphone** button if the device changes. **+ line** adds narration explicitly; pressing Record only records or retakes the line currently on screen. Close the app any time; on relaunch it puts you back on the first unrecorded line.
+
+Only one VO Studio server may use the default port. Launching it again opens the existing studio instead of silently starting another process against the same project data.
 
 ## Output
 
