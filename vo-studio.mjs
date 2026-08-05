@@ -1412,8 +1412,17 @@ function ask(title, fields, okLabel, danger) {
     const id = 'mf' + i;
     const inner =
       f.type === 'textarea' ? '<textarea id="' + id + '">' + esc(f.value || '') + '</textarea>' :
-      f.type === 'select' ? '<select id="' + id + '">' + (f.options || []).map(o =>
-        '<option' + (o === f.value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select>' :
+      // Options always carry an explicit value. Without one the browser hands
+      // back the option's *text*, which the HTML spec collapses whitespace in,
+      // so any label holding a double space — part names do, since stripping
+      // punctuation leaves them behind — comes back as something that matches
+      // nothing. Pass {label, value} to separate the two.
+      f.type === 'select' ? '<select id="' + id + '">' + (f.options || []).map(o => {
+        const label = o && o.label != null ? o.label : o;
+        const value = o && o.value != null ? o.value : o;
+        return '<option value="' + esc(String(value)) + '"' +
+          (String(value) === String(f.value) ? ' selected' : '') + '>' + esc(String(label)) + '</option>';
+      }).join('') + '</select>' :
       '<input type="text" id="' + id + '" value="' + esc(f.value || '') + '" />';
     return '<label class="field">' + (f.label ? '<span>' + esc(f.label) + '</span>' : '') + inner + '</label>';
   }).join('');
@@ -1595,17 +1604,23 @@ async function addScene() {
   const parts = partsInOrder();
   // Numbered so two long part names that truncate to the same text still give
   // distinct options, since the choice comes back as its label.
-  const gaps = parts.map((p, i) =>
-    (i + 1) + '. ' + (i === 0 ? 'at the start, before ' + shortPart(p) : 'between ' + shortPart(parts[i - 1]) + ' and ' + shortPart(p)));
-  if (parts.length) gaps.push((parts.length + 1) + '. at the end, after ' + shortPart(parts[parts.length - 1]));
+  // The gap is carried as its index, never as its label — see the select
+  // handling in ask() for why a label cannot be trusted to come back intact.
+  const gaps = parts.map((p, i) => ({
+    value: i,
+    label: (i + 1) + '. ' + (i === 0
+      ? 'at the start, before ' + shortPart(p)
+      : 'between ' + shortPart(parts[i - 1]) + ' and ' + shortPart(p)),
+  }));
+  if (parts.length) gaps.push({value: parts.length, label: (parts.length + 1) + '. at the end, after ' + shortPart(parts[parts.length - 1])});
   const r = await ask('New part', [
     {key: 'part', label: 'part name', value: 'Scene ' + next},
     {key: 'text', label: 'first narration line', type: 'textarea', value: ''},
-    ...(gaps.length ? [{key: 'where', label: 'position', type: 'select', options: gaps, value: gaps[gaps.length - 1]}] : []),
+    ...(gaps.length ? [{key: 'where', label: 'position', type: 'select', options: gaps, value: String(gaps.length - 1)}] : []),
   ], 'create');
   if (!r || !r.part) return;
-  const gap = gaps.indexOf(r.where);
-  const place = gap <= 0 ? (parts.length ? {beforePart: parts[0]} : null) : {afterPart: parts[gap - 1]};
+  const gap = Number(r.where);
+  const place = !parts.length ? null : gap <= 0 ? {beforePart: parts[0]} : {afterPart: parts[gap - 1]};
   addLine(r.part, r.text, place);
 }
 
