@@ -1099,6 +1099,44 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Reorder. "before" is where the entry should land, counted in the current
+  // list: 0 puts it at the very top, lines.length at the very end.
+  if (p === '/api/moveline' && req.method === 'POST') {
+    if (recIdx != null || finalizing) return json(res, {error: 'finish the current recording first'}, 409);
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const {idx, before} = JSON.parse(body);
+      if (!lines[idx]) return json(res, {error: 'no such entry'}, 400);
+      const flat = toFlat(lines);
+      const target = Math.min(Math.max(Number(before) || 0, 0), flat.length);
+      const [item] = flat.splice(idx, 1);
+      // one slot vanished when the entry was lifted out
+      const at = target > idx ? target - 1 : target;
+      if (at === idx) return json(res, {ok: true, idx, part: item.part, count: lines.length});
+      // A part is one contiguous block, which is what lets the sidebar print its
+      // heading once. Dropping into the middle of another part therefore has to
+      // mean joining it, or the block would be split in two.
+      const prev = flat[at - 1];
+      const next = flat[at];
+      const part =
+        (prev && prev.part === item.part) || (next && next.part === item.part)
+          ? item.part
+          : prev ? prev.part : next ? next.part : item.part;
+      if (part !== item.part) {
+        // The visible part is a label; takePart is the storage address. Pin the
+        // address the entry already had so its recordings follow it across.
+        if (item.takePart == null) item.takePart = slugPart(item.part);
+        item.part = part;
+      }
+      flat.splice(at, 0, item);
+      writeJsonAtomic(SCRIPT_FILE, flat);
+      lines = buildLines(flat);
+      json(res, {ok: true, idx: at, part, count: lines.length});
+    });
+    return;
+  }
+
   if (p === '/api/device' && req.method === 'POST') {
     let body = '';
     req.on('data', (d) => (body += d));
@@ -1224,6 +1262,13 @@ const HTML = /* html */ `<!doctype html>
   .ln .del:hover { color:var(--coral); }
   .ln .cnt { flex:none; font-size:10px; color:var(--yellow); border:1px solid rgba(255,210,0,0.35); border-radius:8px;
              padding:0 5px; font-variant-numeric:tabular-nums; }
+  .ln .grip { flex:none; width:10px; color:transparent; font-size:12px; line-height:1; cursor:grab; letter-spacing:1px; }
+  .ln:hover .grip { color:var(--faint); }
+  .ln.dragging { opacity:0.35; }
+  /* where the entry would land, drawn on the neighbour it would sit against */
+  .ln.dropbefore { box-shadow:inset 0 2px 0 var(--teal); }
+  .ln.dropafter { box-shadow:inset 0 -2px 0 var(--teal); }
+  .part.dropbefore { box-shadow:inset 0 2px 0 var(--teal); }
 
   #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; }
   #crumb { position:absolute; top:24px; left:40px; right:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim);
@@ -1408,7 +1453,7 @@ const HTML = /* html */ `<!doctype html>
       <button class="btn gold" id="finalize" title="normalize the selected take of every line to one loudness and export the finished clips + manifest to final/">FINALIZE</button>
     </div>
     <div id="bg"></div>
-    <div id="hint"><kbd>space</kbd> record / stop &nbsp; <kbd>←</kbd><kbd>→</kbd> navigate</div>
+    <div id="hint"><kbd>space</kbd> record / stop &nbsp; <kbd>←</kbd><kbd>→</kbd> navigate &nbsp; <kbd>alt</kbd>+<kbd>↑</kbd><kbd>↓</kbd> reorder</div>
   </div>
 </div>
 <script>
@@ -1565,10 +1610,22 @@ function renderProjects() {
 let lastListHtml = '', lastCurShown = -1;
 
 function renderList() {
+  // Rebuilding the list mid-drag would tear out the row under the cursor and
+  // cancel the drag; the poll after the drop redraws it.
+  if (dragFrom != null) return;
   let html = '', lastPart = '';
   (S.lines || []).forEach((l, i) => {
-    if (l.part !== lastPart) { html += '<div class="part" title="' + esc(l.part) + '">' + esc(l.part) + '</div>'; lastPart = l.part; }
-    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" id="ln' + i + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
+    if (l.part !== lastPart) {
+      html += '<div class="part" id="pt' + i + '" title="' + esc(l.part) + '"' +
+        ' ondragover="dragOverGap(event,' + i + ')" ondrop="dropRow(event)">' + esc(l.part) + '</div>';
+      lastPart = l.part;
+    }
+    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" id="ln' + i + '" draggable="true"' +
+      ' onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')"' +
+      ' ondragstart="dragStart(event,' + i + ')" ondragover="dragOverRow(event,' + i + ')"' +
+      ' ondrop="dropRow(event)" ondragend="dragEnd()"' +
+      ' title="drag to reorder · double-click to rename">' +
+      '<span class="grip">⠿</span>' +
       '<span class="num">' + (i + 1) + '</span>' +
       '<span class="t">' + esc(l.text) + '</span>' +
       ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
@@ -1594,6 +1651,80 @@ function renderList() {
     // sense of what comes next.
     if (row) row.scrollIntoView({block: 'center'});
   }
+}
+
+// ---- reordering ----
+// Order is the script, so it has to be editable in place: drag a line onto the
+// gap you want it in, or nudge it with alt + arrows. Parts stay contiguous, so
+// dropping inside another part's block means joining that part — the entry
+// keeps its recordings either way, because takes are addressed by takePart/nn
+// rather than by position.
+let dragFrom = null, dropAt = null;
+
+function clearDropMark() {
+  document.querySelectorAll('.dropbefore,.dropafter').forEach(el => el.classList.remove('dropbefore', 'dropafter'));
+}
+
+function setDropAt(n) {
+  if (n === dropAt) return;
+  dropAt = n;
+  clearDropMark();
+  const total = (S.lines || []).length;
+  const el = n >= total ? $('ln' + (total - 1)) : $('pt' + n) || $('ln' + n);
+  if (el) el.classList.add(n >= total ? 'dropafter' : 'dropbefore');
+}
+
+window.dragStart = (e, i) => {
+  dragFrom = i;
+  dropAt = null;
+  e.dataTransfer.effectAllowed = 'move';
+  // Firefox refuses to start a drag without payload, even one nobody reads.
+  try { e.dataTransfer.setData('text/plain', String(i)); } catch (err) {}
+  const el = $('ln' + i);
+  if (el) el.classList.add('dragging');
+};
+
+window.dragOverRow = (e, i) => {
+  if (dragFrom == null) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const r = e.currentTarget.getBoundingClientRect();
+  setDropAt(e.clientY - r.top > r.height / 2 ? i + 1 : i);
+};
+
+// a part heading means "the top of this part"
+window.dragOverGap = (e, i) => {
+  if (dragFrom == null) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  setDropAt(i);
+};
+
+window.dragEnd = () => {
+  dragFrom = null;
+  dropAt = null;
+  clearDropMark();
+  document.querySelectorAll('.ln.dragging').forEach(el => el.classList.remove('dragging'));
+};
+
+window.dropRow = (e) => {
+  e.preventDefault();
+  const from = dragFrom, before = dropAt;
+  dragEnd();
+  if (from != null && before != null) moveLine(from, before);
+};
+
+async function moveLine(from, before) {
+  if (before === from || before === from + 1) return; // already there
+  const wasPart = S.lines[from].part;
+  const r = await api('/api/moveline', {method:'POST', body: JSON.stringify({idx: from, before})});
+  if (r.error) { toast(r.error, 'err'); tick(); return; }
+  cur = r.idx;
+  curInit = true;
+  lastFP = '';
+  lastCurShown = -1; // scroll the moved entry back into view
+  await tick();
+  if (r.part !== wasPart) toast('Moved into ' + r.part, 'ok');
 }
 
 async function doImport(text) {
@@ -1918,6 +2049,15 @@ $('projfile').onchange = async (e) => {
   if (!sw) return;
   doImport(text);
 };
+// the empty space under the last line is the end of the script
+$('list').addEventListener('dragover', (e) => {
+  if (dragFrom == null || e.target !== $('list')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  setDropAt(S.lines.length);
+});
+$('list').addEventListener('drop', (e) => dropRow(e));
+
 $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
@@ -1935,6 +2075,13 @@ $('finalize').onclick = async () => {
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || !S || !S.lines.length) return;
   if (modalOpen() || $('settings').style.display === 'flex') return;
+  // alt + up/down walks the current entry through the script one step at a time
+  if (e.altKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+    e.preventDefault();
+    const up = e.code === 'ArrowUp';
+    if (up ? cur > 0 : cur < S.lines.length - 1) moveLine(cur, up ? cur - 1 : cur + 2);
+    return;
+  }
   if (e.code === 'Space') { e.preventDefault(); toggleRec(); }
   if (e.code === 'ArrowRight') $('next').click();
   if (e.code === 'ArrowLeft') $('prev').click();

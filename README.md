@@ -69,6 +69,8 @@ The sidebar picks the project. **+** starts an empty one and **↓** continues a
 
 After the script loads you pick a microphone once (it's remembered), and you read. Use the **microphone** button if the device changes. **+ line** adds narration to any part and drops it in right after the line you're on; **+ scene** starts a new part. Pressing Record only records or retakes the line currently on screen. Close the app any time; on relaunch it puts you back on the first unrecorded line.
 
+Order is editable in place. Drag a line in the sidebar to wherever it belongs — onto a part heading to put it at the top of that part, into the empty space below the list to send it to the end — or nudge the line you're on with <kbd>alt</kbd> + <kbd>↑</kbd>/<kbd>↓</kbd>. Dropping a line inside another part's block moves it into that part; it keeps its recordings either way, because takes are addressed by their permanent `takePart`/`n` rather than by position.
+
 Close the browser tab to quit. The studio notices the window is gone and shuts the server down with it, so there is no terminal left to clean up — and because the page is built into the process at startup, a stale server can never serve you an old copy of the app. A take still recording when you close is saved and cleaned first. Pass `--keep-alive` to leave the server running headless instead.
 
 Only one VO Studio server may use the default port. Launching it again opens the existing studio instead of silently starting another process against the same project data.
