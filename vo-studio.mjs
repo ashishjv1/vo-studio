@@ -994,13 +994,30 @@ const server = http.createServer((req, res) => {
       // to read out.
       const supplied = String(req_.text ?? '').trim();
       const text = supplied || `New narration line ${n}`;
-      // Insert directly after the line you are on, so a script can be built in
-      // reading order. Without a position, a new line lands at the end of its
-      // own part and a brand new part lands at the end of the script.
+      // Where the entry lands. Part names are labels, never sort keys, so a new
+      // part has to be told where it goes: beforePart/afterPart bracket an
+      // existing part's block. Otherwise a line joins the end of its own part's
+      // block and a brand new part goes to the end of the script.
       const after = Number(req_.after);
+      // A part occupies one contiguous block, which is what lets the sidebar
+      // print its heading once. Reusing an existing name means joining that
+      // block, so the requested position is dropped rather than splitting it.
+      const exists = flat.some((f) => f.part === part);
+      const beforePart = !exists && req_.beforePart ? cleanPart(req_.beforePart) : null;
+      const afterPart = !exists && req_.afterPart ? cleanPart(req_.afterPart) : null;
       let at = flat.length;
       if (Number.isInteger(after) && after >= 0 && after < flat.length && flat[after].part === part) {
         at = after + 1;
+      } else if (beforePart) {
+        const first = flat.findIndex((f) => f.part === beforePart);
+        if (first >= 0) at = first;
+      } else if (afterPart) {
+        for (let i = flat.length - 1; i >= 0; i--) {
+          if (flat[i].part === afterPart) {
+            at = i + 1;
+            break;
+          }
+        }
       } else {
         for (let i = flat.length - 1; i >= 0; i--) {
           if (flat[i].part === part) {
@@ -1468,11 +1485,11 @@ async function doImport(text) {
   tick();
 }
 
-async function addLine(part, text, after) {
+async function addLine(part, text, place) {
   const body = {
     ...(part ? {part} : (S && S.lines.length ? {part: S.lines[cur].part} : {})),
     ...(text ? {text} : {}),
-    ...(after != null ? {after} : {}),
+    ...(place || {}),
   };
   const r = await api('/api/addline', {method:'POST', body: JSON.stringify(body)});
   if (r.error) { toast(r.error, 'err'); return; }
@@ -1496,18 +1513,29 @@ async function addLineHere() {
   ], 'add');
   if (!r || !r.text) return;
   const part = r.part || here;
-  addLine(part, r.text, part === here ? cur : null);
+  addLine(part, r.text, part === here ? {after: cur} : null);
 }
 
+// A part name is a label, not a sort key, so a new part cannot find its own
+// place — calling one "Scene 0" does not float it above "Scene 1". Ask where it
+// goes relative to the part being read.
+const AT_END = 'at the end of the script';
 async function addScene() {
   const nums = (S.lines || []).map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
   const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
+  const here = S.lines.length ? S.lines[cur].part : null;
+  const before = 'before ' + here;
+  const after = 'after ' + here;
   const r = await ask('New part', [
     {key: 'part', label: 'part name', value: 'Scene ' + next},
     {key: 'text', label: 'first narration line', type: 'textarea', value: ''},
+    ...(here ? [{key: 'where', label: 'position', type: 'select', options: [AT_END, before, after], value: AT_END}] : []),
   ], 'create');
   if (!r || !r.part) return;
-  addLine(r.part, r.text);
+  const place =
+    r.where === before ? {beforePart: here} :
+    r.where === after ? {afterPart: here} : null;
+  addLine(r.part, r.text, place);
 }
 
 function showMics() {
