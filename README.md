@@ -61,7 +61,13 @@ Headings (`# Intro`, `Chapter 2`, `OUTRO`) become parts, and paragraphs are spli
 
 If you'd rather manage the file yourself, `script.json` is a plain list of entries (see `script.example.json`). VO Studio adds `n` and, when a visible section has moved, `takePart`. Those fields are the stable recording address and should be retained.
 
-After the script loads you pick a microphone once (it's remembered), and you read. Use the **microphone** button if the device changes. **+ line** adds narration explicitly; pressing Record only records or retakes the line currently on screen. Close the app any time; on relaunch it puts you back on the first unrecorded line.
+Part names are shown the way you wrote them, punctuation and all. Only the folder a take records into is reduced to a filesystem-safe form, so `## PART 3 — The Turn (10 beats)` reads properly in the sidebar.
+
+## Projects
+
+The sidebar picks the project. **+** starts an empty one and **↓** continues an existing project from its `script.json` — pick that file and load it into a new project or merge it into one you already have. Because the file carries each line's permanent address, dropping the matching `takes/` folder next to it reconnects every recording, which makes a project portable between machines and recoverable from a backup.
+
+After the script loads you pick a microphone once (it's remembered), and you read. Use the **microphone** button if the device changes. **+ line** adds narration to any part and drops it in right after the line you're on; **+ scene** starts a new part. Pressing Record only records or retakes the line currently on screen. Close the app any time; on relaunch it puts you back on the first unrecorded line.
 
 Only one VO Studio server may use the default port. Launching it again opens the existing studio instead of silently starting another process against the same project data.
 

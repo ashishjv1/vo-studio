@@ -35,6 +35,13 @@ const CFG = path.join(WORK, '.vo-studio.json');
 const TMP_DIR = path.join(WORK, '.vo-tmp');
 const PROJECTS_DIR = path.join(WORK, 'projects');
 const slugProject = (s) => String(s).replace(/[^\w\- ]/g, '').trim() || 'project';
+// A part has two names. cleanPart is what you read in the sidebar and keeps the
+// punctuation of the original heading; slugPart is the folder it records into.
+// Only the slug may touch the filesystem, and it must stay byte-identical to
+// what earlier versions produced — runs of spaces included, since stripping
+// punctuation out of a heading leaves them behind and existing take folders are
+// named that way. Collapsing them here silently orphans every old recording.
+const cleanPart = (s) => String(s ?? 'Script').trim() || 'Script';
 const slugPart = (s) => String(s ?? 'Script').replace(/[^\w\- ]/g, '').trim() || 'Script';
 
 // each project is a folder under projects/ with its own script + takes + out.
@@ -132,7 +139,7 @@ let lines = [];
 const buildLines = (flat) => {
   const counters = {};
   return flat.map((l) => {
-    const part = slugPart(l.part);
+    const part = cleanPart(l.part);
     counters[part] = (counters[part] ?? 0) + 1;
     // Every line keeps a stable storage address. Display parts and ordering may
     // change across script revisions without moving or disconnecting a take.
@@ -158,13 +165,14 @@ const buildLines = (flat) => {
 };
 
 // Persist the storage address for every line. takePart is omitted when it is
-// identical to the visible part to keep script.json readable.
+// just the slug of the visible part, which is the common case, to keep
+// script.json readable.
 const toFlat = (ls) =>
   ls.map((l) => ({
     part: l.part,
     text: l.text,
     n: l.n,
-    ...(l.takePart !== l.part ? {takePart: l.takePart} : {}),
+    ...(l.takePart !== slugPart(l.part) ? {takePart: l.takePart} : {}),
     ...(l.auto ? {auto: true} : {}),
   }));
 
@@ -400,7 +408,8 @@ const reconcileImport = (incoming) => {
   let preservedRecorded = 0;
   let created = 0;
   const merged = prepared.map((raw, newIndex) => {
-    const part = slugPart(raw.part);
+    const part = cleanPart(raw.part);
+    const partSlug = slugPart(part);
     if (raw.__inherit) {
       const hit = raw.__inherit;
       claimed.add(hit.i);
@@ -410,7 +419,7 @@ const reconcileImport = (incoming) => {
         part,
         text: String(raw.text).trim(),
         n: hit.L.n,
-        ...(hit.L.takePart !== part ? {takePart: hit.L.takePart} : {}),
+        ...(hit.L.takePart !== partSlug ? {takePart: hit.L.takePart} : {}),
         ...((raw.auto || hit.L.auto) ? {auto: true} : {}),
       };
     }
@@ -430,7 +439,7 @@ const reconcileImport = (incoming) => {
         part,
         text: String(raw.text).trim(),
         n: hit.L.n,
-        ...(hit.L.takePart !== part ? {takePart: hit.L.takePart} : {}),
+        ...(hit.L.takePart !== partSlug ? {takePart: hit.L.takePart} : {}),
         ...((raw.auto || hit.L.auto) ? {auto: true} : {}),
       };
     }
@@ -449,7 +458,7 @@ const reconcileImport = (incoming) => {
       part,
       text: String(raw.text).trim(),
       n,
-      ...(explicitPart !== part ? {takePart: explicitPart} : {}),
+      ...(explicitPart !== partSlug ? {takePart: explicitPart} : {}),
       ...(raw.auto ? {auto: true} : {}),
     };
   });
@@ -917,11 +926,12 @@ const server = http.createServer((req, res) => {
       const clean = slugProject(name);
       const exists = listProjects().includes(clean);
       if (!exists && !create) return json(res, {error: 'no such project'}, 400);
+      if (exists && create) return json(res, {error: `a project called "${clean}" already exists`}, 409);
       loadProject(clean);
       const c = loadCfg();
       c.activeProject = clean;
       writeJsonAtomic(CFG, c);
-      json(res, {ok: true, project: clean});
+      json(res, {ok: true, project: clean, count: lines.length});
     });
     return;
   }
@@ -974,21 +984,32 @@ const server = http.createServer((req, res) => {
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       const req_ = body ? JSON.parse(body) : {};
-      const part = slugPart(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'));
+      const part = cleanPart(req_.part ?? (lines.length ? lines[lines.length - 1].part : 'Scene 1'));
       const flat = toFlat(lines);
-      const used = occupiedSlots().get(part) ?? new Set();
+      const used = occupiedSlots().get(slugPart(part)) ?? new Set();
       let n = 1;
       while (used.has(n)) n++;
-      const text = String(req_.text ?? '').trim() || `New narration line ${n}`;
-      // A new line goes at the end of its visible part; a new part goes at the end.
+      // Narration text makes a real line. Without it this is an unlabelled take
+      // slot, which the teleprompter renders as a placeholder rather than words
+      // to read out.
+      const supplied = String(req_.text ?? '').trim();
+      const text = supplied || `New narration line ${n}`;
+      // Insert directly after the line you are on, so a script can be built in
+      // reading order. Without a position, a new line lands at the end of its
+      // own part and a brand new part lands at the end of the script.
+      const after = Number(req_.after);
       let at = flat.length;
-      for (let i = flat.length - 1; i >= 0; i--) {
-        if (flat[i].part === part) {
-          at = i + 1;
-          break;
+      if (Number.isInteger(after) && after >= 0 && after < flat.length && flat[after].part === part) {
+        at = after + 1;
+      } else {
+        for (let i = flat.length - 1; i >= 0; i--) {
+          if (flat[i].part === part) {
+            at = i + 1;
+            break;
+          }
         }
       }
-      flat.splice(at, 0, {part, text, n, auto: true});
+      flat.splice(at, 0, {part, text, n, ...(supplied ? {} : {auto: true})});
       writeJsonAtomic(SCRIPT_FILE, flat);
       lines = buildLines(flat);
       json(res, {ok: true, count: lines.length, idx: at});
@@ -1170,6 +1191,37 @@ const HTML = /* html */ `<!doctype html>
   #importer textarea:focus, #importer.drag textarea { border-color:var(--teal); }
   #importer .row { display:flex; gap:12px; }
   #importer .note { font-size:12.5px; color:var(--faint); max-width:660px; text-align:center; line-height:1.8; }
+
+  /* In-page dialogs. Chrome lets you permanently mute a page's native
+     prompt/confirm, which used to silently disable every editing action here. */
+  #modal { position:fixed; inset:0; background:rgba(10,11,14,0.82); backdrop-filter:blur(10px);
+           display:none; align-items:center; justify-content:center; z-index:20; }
+  #modal.on { display:flex; }
+  #modal .mpanel { width:560px; max-width:calc(100vw - 60px); max-height:calc(100vh - 80px); overflow-y:auto;
+    background:#12141a; border:1px solid rgba(232,226,212,0.14); border-radius:16px; padding:26px 28px;
+    display:flex; flex-direction:column; gap:18px; box-shadow:0 24px 70px rgba(0,0,0,0.6); }
+  #modal h3 { margin:0; font-size:13px; letter-spacing:0.22em; color:var(--dim); font-weight:700; text-transform:uppercase; }
+  #modal .mtext { font-size:14px; line-height:1.65; color:var(--bone); white-space:pre-wrap; margin:0; }
+  #modal .mtext em { color:var(--dim); font-style:normal; }
+  #modal .field { display:flex; flex-direction:column; gap:7px; }
+  #modal .field > span { font-size:11.5px; letter-spacing:0.14em; text-transform:uppercase; color:var(--faint); }
+  #modal input[type=text], #modal textarea, #modal select {
+    width:100%; background:rgba(232,226,212,0.05); border:1px solid rgba(232,226,212,0.18); border-radius:10px;
+    color:var(--bone); padding:11px 13px; font-size:14px; font-family:inherit; outline:none; transition:border-color .15s; }
+  #modal textarea { min-height:96px; resize:vertical; line-height:1.55; }
+  #modal input[type=text]:focus, #modal textarea:focus, #modal select:focus { border-color:var(--teal); }
+  #modal .mrow { display:flex; gap:10px; justify-content:flex-end; }
+  #modal .btn.danger { border-color:rgba(255,79,94,0.5); color:var(--coral); }
+  #modal .btn.danger:hover { background:rgba(255,79,94,0.12); border-color:var(--coral); }
+
+  #toasts { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); z-index:30;
+            display:flex; flex-direction:column; gap:8px; align-items:center; pointer-events:none; }
+  .toast { background:#12141a; border:1px solid rgba(232,226,212,0.16); border-radius:11px; padding:11px 18px;
+           font-size:13px; color:var(--bone); box-shadow:0 12px 34px rgba(0,0,0,0.5); max-width:70vw;
+           white-space:pre-wrap; animation:rise .18s ease; }
+  .toast.err { border-color:rgba(255,79,94,0.5); color:var(--coral); }
+  .toast.ok { border-color:rgba(0,168,150,0.5); }
+  @keyframes rise { from { opacity:0; transform:translateY(8px); } }
 </style>
 </head>
 <body>
@@ -1207,14 +1259,27 @@ const HTML = /* html */ `<!doctype html>
     <button class="btn" id="importclose" style="display:none">close</button>
   </div>
 </div>
+<div id="modal">
+  <div class="mpanel">
+    <h3 id="mtitle"></h3>
+    <div id="mbody"></div>
+    <div class="mrow">
+      <button class="btn" id="mcancel">cancel</button>
+      <button class="btn teal" id="mok">ok</button>
+    </div>
+  </div>
+</div>
+<div id="toasts"></div>
 <div id="app">
   <div id="side">
     <div id="sidehead">
       <h1>VO STUDIO</h1>
       <div id="projbar">
         <select id="projsel" title="switch project"></select>
-        <button class="btn icon" id="projnew" title="new project">+</button>
+        <button class="btn icon" id="projopen" title="open a project from a script.json file">↓</button>
+        <button class="btn icon" id="projnew" title="new empty project">+</button>
       </div>
+      <input type="file" id="projfile" accept=".json" style="display:none" />
       <div id="progress"><div id="progfill"></div></div>
       <div id="progtext"></div>
     </div>
@@ -1251,6 +1316,83 @@ const api = (p, opt) => fetch(p, opt).then(r => r.json());
 
 let importOpen = false;
 
+// ---- dialogs ----
+// Native prompt/confirm are unusable here: after a few of them Chrome offers
+// "prevent this page from creating additional dialogs", and once that is ticked
+// every prompt returns null, so adding lines and projects fails in silence.
+let modalDone = null;
+
+function modalOpen() { return $('modal').classList.contains('on'); }
+
+function closeModal(value) {
+  if (!modalDone) return;
+  const done = modalDone;
+  modalDone = null;
+  $('modal').classList.remove('on');
+  $('mbody').innerHTML = '';
+  done(value);
+}
+
+// fields: [{key, label, value, type:'text'|'textarea'|'select', options:[...]}]
+// Resolves to an object of values, or null when cancelled.
+function ask(title, fields, okLabel, danger) {
+  $('mtitle').textContent = title;
+  $('mbody').innerHTML = fields.map((f, i) => {
+    if (f.type === 'note') return '<p class="mtext">' + esc(f.text) + '</p>';
+    const id = 'mf' + i;
+    const inner =
+      f.type === 'textarea' ? '<textarea id="' + id + '">' + esc(f.value || '') + '</textarea>' :
+      f.type === 'select' ? '<select id="' + id + '">' + (f.options || []).map(o =>
+        '<option' + (o === f.value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select>' :
+      '<input type="text" id="' + id + '" value="' + esc(f.value || '') + '" />';
+    return '<label class="field">' + (f.label ? '<span>' + esc(f.label) + '</span>' : '') + inner + '</label>';
+  }).join('');
+  $('mok').textContent = okLabel || 'ok';
+  $('mok').className = 'btn ' + (danger ? 'danger' : 'teal');
+  $('mcancel').style.display = '';
+  $('modal').classList.add('on');
+  const first = $('mbody').querySelector('input,textarea,select');
+  if (first) { first.focus(); if (first.select) first.select(); }
+  return new Promise((resolve) => {
+    modalDone = (ok) => {
+      if (!ok) return resolve(null);
+      const out = {};
+      fields.forEach((f, i) => { if (f.type !== 'note') out[f.key] = $('mf' + i).value.trim(); });
+      resolve(out);
+    };
+  });
+}
+
+function confirmBox(title, message, okLabel, danger) {
+  $('mtitle').textContent = title;
+  $('mbody').innerHTML = '<p class="mtext">' + esc(message) + '</p>';
+  $('mok').textContent = okLabel || 'ok';
+  $('mok').className = 'btn ' + (danger ? 'danger' : 'teal');
+  $('mcancel').style.display = '';
+  $('modal').classList.add('on');
+  $('mok').focus();
+  return new Promise((resolve) => { modalDone = (ok) => resolve(Boolean(ok)); });
+}
+
+function tell(title, message) {
+  $('mtitle').textContent = title;
+  $('mbody').innerHTML = '<p class="mtext">' + esc(message) + '</p>';
+  $('mok').textContent = 'close';
+  $('mok').className = 'btn teal';
+  $('mcancel').style.display = 'none';
+  $('modal').classList.add('on');
+  $('mok').focus();
+  return new Promise((resolve) => { modalDone = () => resolve(); });
+}
+
+function toast(message, kind) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (kind ? ' ' + kind : '');
+  el.textContent = message;
+  $('toasts').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3200);
+}
+
 function setImporter(show, dismissible) {
   $('importer').style.display = show ? 'flex' : 'none';
   $('skipbtn').style.display = dismissible ? 'none' : '';
@@ -1274,44 +1416,66 @@ function renderProjects() {
   if (sel.dataset.sig !== opts) { sel.innerHTML = opts; sel.dataset.sig = opts; }
 }
 
+let lastListHtml = '', lastCurShown = -1;
+
 function renderList() {
   let html = '', lastPart = '';
   (S.lines || []).forEach((l, i) => {
     if (l.part !== lastPart) { html += '<div class="part">' + esc(l.part) + '</div>'; lastPart = l.part; }
-    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
+    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" id="ln' + i + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
       '<span class="num">' + (i + 1) + '</span>' +
       '<span class="t">' + esc(l.text) + '</span>' +
       ((l.takes || []).length > 1 ? '<span class="cnt">' + l.takes.length + ' takes</span>' : '') +
       '<span class="del" onclick="delLine(event,' + i + ')" title="delete this entry">×</span>' +
       '<span class="tick' + (l.has ? '' : ' miss') + '">' + (l.st === 'cleaning' ? '…' : '✓') + '</span></div>';
   });
-  $('list').innerHTML = html;
+  const box = $('list');
+  // This runs on every poll. Rewriting innerHTML unconditionally dropped the
+  // scroll position each time, which made a long script impossible to browse,
+  // so only touch the DOM when something actually changed and put the scroll
+  // back where the reader left it.
+  if (html !== lastListHtml) {
+    const keep = box.scrollTop;
+    box.innerHTML = html;
+    lastListHtml = html;
+    box.scrollTop = keep;
+  }
+  if (cur !== lastCurShown) {
+    lastCurShown = cur;
+    const row = $('ln' + cur);
+    if (row) row.scrollIntoView({block: 'nearest'});
+  }
 }
 
 async function doImport(text) {
   if (!text || !text.trim()) return;
-  if (S && S.lines.length && !confirm('Merge this revision into the current project?\n\nMatching recordings will be preserved by text. New or edited narration will remain unrecorded. A script backup is created automatically.')) return;
+  if (S && S.lines.length) {
+    const go = await confirmBox('Merge revision',
+      'Matching recordings are preserved by their narration text. New or edited lines stay unrecorded, ' +
+      'and lines that vanish from the script keep their WAVs. A timestamped backup is written first.',
+      'merge');
+    if (!go) return;
+  }
   const r = await api('/api/import', {method:'POST', body: JSON.stringify({text})});
-  if (r.error) { alert(r.error); return; }
-  alert(
-    'Script revision merged.\n\n' +
-    r.preservedRecorded + ' recorded lines preserved\n' +
-    r.created + ' new or edited lines to record\n' +
-    r.removedRecorded + ' recorded lines no longer in the script (WAVs kept)\n\n' +
-    (r.backup ? 'Backup: ' + r.backup : 'No previous script needed backing up.')
-  );
+  if (r.error) { toast(r.error, 'err'); return; }
+  await tell('Revision merged',
+    r.preservedRecorded + ' recorded lines preserved\\n' +
+    r.created + ' new or edited lines to record\\n' +
+    r.removedRecorded + ' recorded lines no longer in the script (WAVs kept)\\n\\n' +
+    (r.backup ? 'Backup: ' + r.backup : 'No previous script needed backing up.'));
   importOpen = false;
   curInit = false;
   tick();
 }
 
-async function addLine(part, text) {
+async function addLine(part, text, after) {
   const body = {
     ...(part ? {part} : (S && S.lines.length ? {part: S.lines[cur].part} : {})),
     ...(text ? {text} : {}),
+    ...(after != null ? {after} : {}),
   };
   const r = await api('/api/addline', {method:'POST', body: JSON.stringify(body)});
-  if (r.error) { alert(r.error); return; }
+  if (r.error) { toast(r.error, 'err'); return; }
   S = await api('/api/state');
   cur = r.idx != null ? r.idx : S.lines.length - 1;
   curInit = true;
@@ -1320,18 +1484,30 @@ async function addLine(part, text) {
   loadAudio();
 }
 
-function addLineHere() {
-  const text = prompt('New narration line');
-  if (text && text.trim()) addLine(null, text.trim());
+// Adding a line no longer means "append to whichever part I happen to be on".
+// You pick the part and the line lands right after the one you are reading.
+async function addLineHere() {
+  const parts = [];
+  (S.lines || []).forEach(l => { if (!parts.includes(l.part)) parts.push(l.part); });
+  const here = S.lines.length ? S.lines[cur].part : null;
+  const r = await ask('Add narration line', [
+    {key: 'text', label: 'narration', type: 'textarea', value: ''},
+    ...(parts.length > 1 ? [{key: 'part', label: 'part', type: 'select', options: parts, value: here}] : []),
+  ], 'add');
+  if (!r || !r.text) return;
+  const part = r.part || here;
+  addLine(part, r.text, part === here ? cur : null);
 }
 
-function addScene() {
-  const nums = S.lines.map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
+async function addScene() {
+  const nums = (S.lines || []).map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
   const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
-  const name = prompt('Scene name', 'Scene ' + next);
-  if (!name || !name.trim()) return;
-  const text = prompt('First narration line');
-  if (text && text.trim()) addLine(name.trim(), text.trim());
+  const r = await ask('New part', [
+    {key: 'part', label: 'part name', value: 'Scene ' + next},
+    {key: 'text', label: 'first narration line', type: 'textarea', value: ''},
+  ], 'create');
+  if (!r || !r.part) return;
+  addLine(r.part, r.text);
 }
 
 function showMics() {
@@ -1386,12 +1562,12 @@ window.goTo = (i) => { cur = i; render(); loadAudio(); };
 window.renameLine = async (e, i) => {
   e.stopPropagation();
   const cur0 = S.lines[i];
-  const name = prompt('Rename this entry', cur0.text);
-  if (name == null) return;
-  const t = name.trim();
-  if (!t || t === cur0.text) return;
-  const r = await api('/api/rename', {method:'POST', body: JSON.stringify({idx: i, text: t})});
-  if (r.error) { alert(r.error); return; }
+  const r = await ask('Edit narration', [
+    {key: 'text', label: 'text', type: 'textarea', value: cur0.text},
+  ], 'save');
+  if (!r || !r.text || r.text === cur0.text) return;
+  const res = await api('/api/rename', {method:'POST', body: JSON.stringify({idx: i, text: r.text})});
+  if (res.error) { toast(res.error, 'err'); return; }
   tick();
 };
 
@@ -1399,9 +1575,12 @@ window.delLine = async (e, i) => {
   e.stopPropagation();
   const L = S.lines[i];
   const rec = (L.takes || []).length;
-  if (!confirm('Delete "' + L.text + '"' + (rec ? ' and its ' + rec + ' recording(s)' : '') + '? This cannot be undone.')) return;
+  const go = await confirmBox('Delete entry',
+    '"' + L.text + '"' + (rec ? '\\n\\nIts ' + rec + ' recording(s) are deleted too.' : '') + '\\n\\nThis cannot be undone.',
+    'delete', true);
+  if (!go) return;
   const r = await api('/api/delline', {method:'POST', body: JSON.stringify({idx: i})});
-  if (r.error) { alert(r.error); return; }
+  if (r.error) { toast(r.error, 'err'); return; }
   if (cur >= r.count) cur = Math.max(0, r.count - 1);
   lastFP = '';
   tick();
@@ -1411,16 +1590,17 @@ window.selTake = async (k) => {
   const L = S.lines[cur];
   if (L.sel === k) { $('player').src = '/audio/' + cur + '/' + k + '?t=' + Date.now(); $('player').play(); return; }
   const r = await api('/api/select', {method:'POST', body: JSON.stringify({idx: cur, k})});
-  if (r.error) { alert(r.error); return; }
+  if (r.error) { toast(r.error, 'err'); return; }
   await tick();
   $('player').play();
 };
 
 window.delTake = async (e, k) => {
   e.stopPropagation();
-  if (!confirm('Delete take ' + k + '? The raw recording is removed too.')) return;
+  const go = await confirmBox('Delete take', 'Take ' + k + ' and its raw recording are removed.', 'delete', true);
+  if (!go) return;
   const r = await api('/api/deltake', {method:'POST', body: JSON.stringify({idx: cur, k})});
-  if (r.error) { alert(r.error); return; }
+  if (r.error) { toast(r.error, 'err'); return; }
   if (r.removedLine) cur = Math.max(0, cur - 1);
   lastFP = '';
   tick();
@@ -1439,7 +1619,7 @@ async function toggleRec() {
     const L = S.lines[cur];
     const advance = !L.auto && (L.takes || []).length <= 1;
     const stopped = await api('/api/stop', {method:'POST'});
-    if (stopped.error) { alert(stopped.error); await tick(); return; }
+    if (stopped.error) { toast(stopped.error, 'err'); await tick(); return; }
     setTimeout(async () => {
       await tick();
       if (advance && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
@@ -1449,7 +1629,7 @@ async function toggleRec() {
     // Retakes are versions of this same line. New narration is only created by
     // the explicit + line control, never as a side effect of pressing Record.
     const started = await api('/api/record/' + cur, {method:'POST'});
-    if (started.error) { alert(started.error); await tick(); return; }
+    if (started.error) { toast(started.error, 'err'); await tick(); return; }
   }
   tick();
 }
@@ -1477,10 +1657,10 @@ async function saveSettings(reclean) {
     presence: +$('s_presence').value, compress: $('s_comp').checked, lufs: +$('s_lufs').value,
   };
   const r = await api('/api/settings', {method:'POST', body: JSON.stringify({settings})});
-  if (r.error) { alert(r.error); return; }
+  if (r.error) { toast(r.error, 'err'); return; }
   if (reclean) {
     const q = await api('/api/reclean', {method:'POST'});
-    if (q.error) alert(q.error);
+    if (q.error) toast(q.error, 'err');
   }
   $('settings').style.display = 'none';
   tick();
@@ -1510,43 +1690,113 @@ document.addEventListener('drop', (e) => {
   $('importer').classList.remove('drag');
   const f = e.dataTransfer.files[0];
   if (!f) return;
-  if (!/\.(?:txt|md|markdown|json)$/i.test(f.name)) { alert('Choose a .txt, .md, .markdown or .json script file.'); return; }
+  if (!/\.(?:txt|md|markdown|json)$/i.test(f.name)) { toast('Choose a .txt, .md, .markdown or .json script file.', 'err'); return; }
   f.text().then(doImport);
 });
 async function switchProject(name, create) {
   const r = await api('/api/project', {method:'POST', body: JSON.stringify({name, create: !!create})});
-  if (r.error) { alert(r.error); tick(); return; }
-  cur = 0; curInit = false; lastFP = ''; importOpen = false;
-  tick();
+  if (r.error) { toast(r.error, 'err'); tick(); return; }
+  cur = 0; curInit = false; lastFP = ''; lastCurShown = -1; importOpen = false;
+  await tick();
+  return r;
 }
 $('projsel').onchange = (e) => switchProject(e.target.value, false);
-$('projnew').onclick = () => {
-  const name = prompt('New project name');
-  if (name && name.trim()) switchProject(name.trim(), true);
+$('projnew').onclick = async () => {
+  const r = await ask('New project', [{key: 'name', label: 'project name', value: ''}], 'create');
+  if (r && r.name) switchProject(r.name, true);
+};
+
+// Continue a project from its script.json: the file carries each line's
+// permanent address (n / takePart), so dropping the matching takes folder
+// alongside it reconnects every recording.
+$('projopen').onclick = () => $('projfile').click();
+$('projfile').onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  const text = await f.text();
+  let entries;
+  try {
+    const parsed = JSON.parse(text);
+    entries = Array.isArray(parsed) ? parsed : (parsed.parts ?? []);
+  } catch {
+    toast('That file is not valid JSON.', 'err');
+    return;
+  }
+  if (!entries.length) { toast('No lines found in that file.', 'err'); return; }
+  const suggested = f.name.replace(/\.json$/i, '').replace(/[._-]?script$/i, '') || 'project';
+  const known = S ? (S.projects || []) : [];
+  const r = await ask('Open project from file', [
+    {key: '_n', type: 'note', text: f.name + ' — ' + entries.length + ' entries.\\n\\n' +
+      'Load it into an existing project to merge by narration text, or into a new one to start from this script.'},
+    {key: 'name', label: 'project', type: 'select', options: ['— new project —'].concat(known), value: '— new project —'},
+    {key: 'fresh', label: 'name for the new project', value: suggested},
+  ], 'load');
+  if (!r) return;
+  const makeNew = r.name === '— new project —';
+  const target = makeNew ? r.fresh : r.name;
+  if (!target) { toast('Give the project a name.', 'err'); return; }
+  const sw = await switchProject(target, makeNew);
+  if (!sw) return;
+  doImport(text);
 };
 $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
 $('finalize').onclick = async () => {
   const done = S.lines.filter(l => l.has).length;
-  if (!confirm('Finalize exports your voiceover: the selected take of every line is normalized to one ' +
-      'loudness (' + S.settings.lufs + ' LUFS across the whole read) and written to the final/ folder as numbered clips ' +
-      'plus a duration manifest.\\n\\n' + done + ' of ' + S.lines.length + ' lines are recorded. Continue?')) return;
+  const go = await confirmBox('Finalize',
+    'The selected take of every line is normalized to one loudness (' + S.settings.lufs +
+    ' LUFS measured across the whole read) and written to final/ as numbered clips plus a duration manifest.\\n\\n' +
+    done + ' of ' + S.lines.length + ' lines are recorded.',
+    'finalize');
+  if (!go) return;
   const r = await api('/api/finalize', {method:'POST'});
-  if (r.error) alert(r.error);
+  if (r.error) toast(r.error, 'err');
 };
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || !S || !S.lines.length) return;
-  if ($('settings').style.display === 'flex') return;
+  if (modalOpen() || $('settings').style.display === 'flex') return;
   if (e.code === 'Space') { e.preventDefault(); toggleRec(); }
   if (e.code === 'ArrowRight') $('next').click();
   if (e.code === 'ArrowLeft') $('prev').click();
 });
+
+$('mok').onclick = () => closeModal(true);
+$('mcancel').onclick = () => closeModal(false);
+$('modal').onclick = (e) => { if (e.target === $('modal')) closeModal(false); };
+// Enter confirms, Escape cancels. A textarea keeps Enter for line breaks and
+// takes Ctrl+Enter instead, since narration is often more than one line.
+$('modal').addEventListener('keydown', (e) => {
+  if (!modalOpen()) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeModal(false); }
+  if (e.key === 'Enter') {
+    const inTextarea = e.target.tagName === 'TEXTAREA';
+    if (!inTextarea || e.ctrlKey || e.metaKey) { e.preventDefault(); closeModal(true); }
+  }
+});
+
 tick();
 setInterval(tick, 800);
 </script>
 </body>
 </html>`;
+
+// The page script lives inside a template literal, so a single-escaped \n in a
+// quoted string becomes a real line break and kills the entire script at parse
+// time — the app then serves a page where nothing at all responds. Compiling it
+// here (without running it) turns that into a startup error instead.
+const checkPageScript = () => {
+  const src = HTML.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
+  try {
+    new Function(src);
+  } catch (e) {
+    console.error(`the page script does not parse: ${e.message}`);
+    console.error('a literal "\\n" inside the HTML template literal is the usual cause; it needs to be "\\\\n".');
+    return false;
+  }
+  return true;
+};
 
 // ---- boot ----
 fs.rmSync(TMP_DIR, {recursive: true, force: true});
@@ -1586,6 +1836,7 @@ const main = async () => {
     console.error('and put it next to vo-studio.mjs, then run the app again.');
     process.exit(1);
   }
+  if (!checkPageScript()) process.exit(1);
   if (process.argv.includes('--setup')) {
     console.log('setup complete, DeepFilterNet is in place');
     return;
