@@ -1412,6 +1412,16 @@ const api = (p, opt) => fetch(p, opt).then(r => r.json());
 
 let importOpen = false;
 
+// Nothing here runs in a place a person would ever see an exception: handlers
+// are fired by clicks and promises are awaited with no catch. An error used to
+// mean a button that quietly did nothing, which is indistinguishable from a
+// feature that was never built. Surface everything.
+window.addEventListener('error', (e) => toast('Error: ' + (e.message || e.error), 'err'));
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  toast('Error: ' + ((r && (r.message || r.stack)) || r), 'err');
+});
+
 // ---- dialogs ----
 // Native prompt/confirm are unusable here: after a few of them Chrome offers
 // "prevent this page from creating additional dialogs", and once that is ticked
@@ -1425,8 +1435,13 @@ function closeModal(value) {
   const done = modalDone;
   modalDone = null;
   $('modal').classList.remove('on');
-  $('mbody').innerHTML = '';
+  // done() reads the field values straight out of the DOM, so the body cannot
+  // be emptied until after it has run. Clearing first left it reading from
+  // elements that no longer existed, which threw inside a click handler where
+  // nothing was watching: the dialog closed, its promise never settled, and
+  // every ask() caller simply stopped at its await.
   done(value);
+  $('mbody').innerHTML = '';
 }
 
 // fields: [{key, label, value, type:'text'|'textarea'|'select', options:[...]}]
