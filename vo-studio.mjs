@@ -727,6 +727,44 @@ const finalize = async () => {
   finalizing = false;
 };
 
+// ---- liveness ----
+// Each open studio holds an EventSource. Closing the tab drops that connection
+// immediately and reliably, even from a hidden tab — a polling heartbeat cannot
+// tell "closed" from "backgrounded", because browsers throttle timers to about
+// once a minute in tabs you are not looking at.
+//
+// This matters because the page is baked into the process at startup: a server
+// left running after the tab closed keeps the port, so the next launch decides
+// a studio is already open and reopens the stale one. Closing the window is how
+// people quit, so that has to actually quit.
+const clients = new Set();
+const KEEP_ALIVE = process.argv.includes('--keep-alive');
+// Comfortably longer than the 1s reconnect the stream asks for, so a blip
+// cannot be mistaken for the window closing.
+const IDLE_GRACE_MS = 8000;
+let idleTimer = null;
+
+const tryShutdown = () => {
+  idleTimer = null;
+  if (KEEP_ALIVE || clients.size) return;
+  // A tab closed mid-take: keep what was captured instead of dropping it, then
+  // wait for the cleaning queue to drain before going.
+  if (recIdx != null) stopRec();
+  if (recIdx != null || finalizing || pendingJobs > 0) {
+    idleTimer = setTimeout(tryShutdown, 1000);
+    return;
+  }
+  console.log('studio closed, shutting down.');
+  server.close();
+  process.exit(0);
+};
+
+const scheduleShutdown = () => {
+  if (KEEP_ALIVE || clients.size) return;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(tryShutdown, IDLE_GRACE_MS);
+};
+
 // ---- HTTP ----
 const json = (res, obj, code = 200) => {
   res.writeHead(code, {'Content-Type': 'application/json'});
@@ -744,6 +782,21 @@ const server = http.createServer((req, res) => {
 
   if (p === '/api/health') {
     return json(res, {ok: true, version: APP_VERSION, pid: process.pid, work: WORK, project: PROJECT});
+  }
+
+  if (p === '/api/alive') {
+    res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive'});
+    res.write('retry: 1000\n\n');
+    clients.add(res);
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    // keeps the socket warm so an idle proxy or timeout cannot quietly drop it
+    const ping = setInterval(() => res.write(': ping\n\n'), 15000);
+    req.on('close', () => {
+      clearInterval(ping);
+      clients.delete(res);
+      scheduleShutdown();
+    });
+    return;
   }
 
   if (p === '/api/state') {
@@ -1416,8 +1469,18 @@ function setImporter(show, dismissible) {
   $('importclose').style.display = dismissible ? '' : 'none';
 }
 
+// Holding this open is how the server knows a studio is still on screen; when
+// the last one closes it shuts itself down. The browser reopens it by itself
+// after a blip, so a dropped connection is not treated as the window closing.
+const alive = new EventSource('/api/alive');
+
 async function tick() {
-  S = await api('/api/state');
+  try {
+    S = await api('/api/state');
+  } catch {
+    // the server has gone; stop rather than spraying the console every 800ms
+    return;
+  }
   renderProjects();
   if (!S.lines.length) { renderList(); setImporter(true, false); return; }
   if (!importOpen) setImporter(false, true);

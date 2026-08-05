@@ -69,6 +69,8 @@ The sidebar picks the project. **+** starts an empty one and **↓** continues a
 
 After the script loads you pick a microphone once (it's remembered), and you read. Use the **microphone** button if the device changes. **+ line** adds narration to any part and drops it in right after the line you're on; **+ scene** starts a new part. Pressing Record only records or retakes the line currently on screen. Close the app any time; on relaunch it puts you back on the first unrecorded line.
 
+Close the browser tab to quit. The studio notices the window is gone and shuts the server down with it, so there is no terminal left to clean up — and because the page is built into the process at startup, a stale server can never serve you an old copy of the app. A take still recording when you close is saved and cleaned first. Pass `--keep-alive` to leave the server running headless instead.
+
 Only one VO Studio server may use the default port. Launching it again opens the existing studio instead of silently starting another process against the same project data.
 
 ## Output
@@ -90,7 +92,7 @@ The manifest is the reason takes are per line. I feed it into a [Remotion](https
 ## Options
 
 ```
-node vo-studio.mjs [--script my-script.json] [--port 4321] [--df path/to/deep-filter.exe] [--no-open]
+node vo-studio.mjs [--script my-script.json] [--port 4321] [--df path/to/deep-filter.exe] [--no-open] [--keep-alive]
 ```
 
 ## Credits
