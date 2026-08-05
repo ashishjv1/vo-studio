@@ -1206,7 +1206,11 @@ const HTML = /* html */ `<!doctype html>
   #list { flex:1; overflow-y:auto; padding:10px; }
   #list::-webkit-scrollbar { width:8px; }
   #list::-webkit-scrollbar-thumb { background:rgba(232,226,212,0.12); border-radius:4px; }
-  .part { font-size:10.5px; letter-spacing:0.22em; color:var(--coral); margin:16px 10px 6px; text-transform:uppercase; font-weight:700; }
+  /* Part names run long. Clamp to two lines so a heading cannot push the script
+     itself off the screen; the full name is on the element's title. */
+  .part { font-size:10.5px; letter-spacing:0.18em; line-height:1.5; color:var(--coral); margin:18px 10px 7px;
+          text-transform:uppercase; font-weight:700; cursor:default;
+          display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
   .ln { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px; border-left:2px solid transparent;
         cursor:pointer; color:var(--dim); font-size:12.5px; line-height:1.35; }
   .ln:hover { background:rgba(232,226,212,0.05); }
@@ -1222,8 +1226,10 @@ const HTML = /* html */ `<!doctype html>
              padding:0 5px; font-variant-numeric:tabular-nums; }
 
   #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; }
-  #crumb { position:absolute; top:24px; left:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim); text-transform:uppercase; }
+  #crumb { position:absolute; top:24px; left:40px; right:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim);
+           text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #crumb b { color:var(--bone); }
+  #crumb .pos { color:var(--faint); }
   #text { font-size:31px; line-height:1.6; max-width:880px; text-align:center; font-family:Georgia,'Times New Roman',serif; }
   #text.label { font-family:Consolas,monospace; font-size:22px; color:var(--dim); letter-spacing:0.04em; }
   #meta { margin-top:24px; height:24px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
@@ -1561,7 +1567,7 @@ let lastListHtml = '', lastCurShown = -1;
 function renderList() {
   let html = '', lastPart = '';
   (S.lines || []).forEach((l, i) => {
-    if (l.part !== lastPart) { html += '<div class="part">' + esc(l.part) + '</div>'; lastPart = l.part; }
+    if (l.part !== lastPart) { html += '<div class="part" title="' + esc(l.part) + '">' + esc(l.part) + '</div>'; lastPart = l.part; }
     html += '<div class="ln' + (i === cur ? ' cur' : '') + '" id="ln' + i + '" onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')" title="double-click to rename">' +
       '<span class="num">' + (i + 1) + '</span>' +
       '<span class="t">' + esc(l.text) + '</span>' +
@@ -1583,7 +1589,10 @@ function renderList() {
   if (cur !== lastCurShown) {
     lastCurShown = cur;
     const row = $('ln' + cur);
-    if (row) row.scrollIntoView({block: 'nearest'});
+    // centred, not 'nearest': the line you are reading belongs in the middle of
+    // its neighbours, rather than flush against the top or bottom edge with no
+    // sense of what comes next.
+    if (row) row.scrollIntoView({block: 'center'});
   }
 }
 
@@ -1622,11 +1631,13 @@ async function addLine(part, text, place) {
   lastFP = '';
   render();
   loadAudio();
+  toast('Added to ' + (S.lines[cur] ? S.lines[cur].part : 'the script'), 'ok');
 }
 
 // Adding a line no longer means "append to whichever part I happen to be on".
 // You pick the part and the line lands right after the one you are reading.
 async function addLineHere() {
+  if (!S) return toast('Still loading the project.', 'err');
   const parts = partsInOrder();
   const here = S.lines.length ? S.lines[cur].part : null;
   const r = await ask('Add narration line', [
@@ -1650,6 +1661,7 @@ const partsInOrder = () => {
 const shortPart = (s) => (s.length > 34 ? s.slice(0, 33) + '…' : s);
 
 async function addScene() {
+  if (!S) return toast('Still loading the project.', 'err');
   const nums = (S.lines || []).map(l => (l.part.match(/^Scene (\d+)$/) || [])[1]).filter(Boolean).map(Number);
   const next = nums.length ? Math.max.apply(null, nums) + 1 : 1;
   const parts = partsInOrder();
@@ -1693,7 +1705,8 @@ function render() {
   const sceneLines = S.lines.filter(l => l.part === L.part);
   const posInScene = sceneLines.indexOf(L) + 1;
   const noun = L.auto ? 'take' : 'line';
-  $('crumb').innerHTML = '<b>' + L.part + '</b> &nbsp;·&nbsp; ' + noun + ' ' + posInScene + ' of ' + sceneLines.length;
+  $('crumb').innerHTML = '<b>' + esc(L.part) + '</b> <span class="pos">&nbsp;·&nbsp; ' + noun + ' ' + posInScene + ' of ' + sceneLines.length + '</span>';
+  $('crumb').title = L.part;
   $('text').textContent = L.text;
   $('text').className = L.auto ? 'label' : '';
   const rec = S.recording === cur;
