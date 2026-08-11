@@ -112,7 +112,7 @@ const ensureDF = async () => {
 // processing settings, adjustable from the UI and persisted in .vo-studio.json.
 // noise maps to deep-filter --atten-lim-db: 100 removes as much as the model
 // can, lower values mix the original room back in, 0 skips denoising.
-const DEFAULTS = {noise: 100, postfilter: false, deess: 0.32, presence: 2.5, compress: true, lufs: -16};
+const DEFAULTS = {noise: 100, postfilter: false, deess: 0.32, presence: 2.5, compress: true, lufs: -16, level: 0.9, tone: 0.5};
 
 // Every take is anchored to this gated speech level before the de-esser,
 // compressor and silence trim see it. All three key off absolute thresholds,
@@ -578,7 +578,8 @@ const readMono16 = (file) => {
     const id = b.toString('latin1', pos, pos + 4);
     const size = b.readUInt32LE(pos + 4);
     const body = pos + 8;
-    if (id === 'fmt ') fmt = {channels: b.readUInt16LE(body + 2), rate: b.readUInt32LE(body + 4), bits: b.readUInt16LE(body + 14)};
+    if (id === 'fmt ')
+      fmt = {tag: b.readUInt16LE(body), channels: b.readUInt16LE(body + 2), rate: b.readUInt32LE(body + 4), bits: b.readUInt16LE(body + 14)};
     else if (id === 'data') {
       data = b.subarray(body, Math.min(b.length, body + size));
       break;
@@ -586,14 +587,20 @@ const readMono16 = (file) => {
     pos = body + size + (size & 1); // chunks are word aligned
   }
   if (!fmt || !data) throw new Error(`${path.basename(file)} has no fmt/data chunk`);
-  if (fmt.bits !== 16) throw new Error(`${path.basename(file)} is ${fmt.bits}-bit, expected 16`);
+  // 16-bit for captures and exports, 32-bit float for the staged intermediates
+  const float = fmt.tag === 3 && fmt.bits === 32;
+  if (!float && fmt.bits !== 16) throw new Error(`${path.basename(file)} is ${fmt.bits}-bit, expected 16 or 32f`);
+  const width = float ? 4 : 2;
   const ch = Math.max(1, fmt.channels);
-  const n = Math.floor(data.length / 2 / ch);
+  const n = Math.floor(data.length / width / ch);
   const pcm = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     let s = 0;
-    for (let c = 0; c < ch; c++) s += data.readInt16LE((i * ch + c) * 2);
-    pcm[i] = s / ch / 32768;
+    for (let c = 0; c < ch; c++) {
+      const at = (i * ch + c) * width;
+      s += float ? data.readFloatLE(at) : data.readInt16LE(at) / 32768;
+    }
+    pcm[i] = s / ch;
   }
   return {pcm, rate: fmt.rate};
 };
@@ -622,10 +629,10 @@ const windowRms = (pcm, rate) => {
 // wants three seconds of material and a good third of these takes are shorter
 // than that, so the standard measurement would be least trustworthy on exactly
 // the short lines that drift the most.
-const measureTake = (file) => {
+const measureTake = (file, withTone = false) => {
   const {pcm, rate} = readMono16(file);
   const {rms, gate} = windowRms(pcm, rate);
-  if (!rms.length) return {level: -Infinity, peak: -Infinity, floor: -Infinity, sec: 0};
+  if (!rms.length) return {level: -Infinity, peak: -Infinity, floor: -Infinity, sec: 0, bands: null};
   let acc = 0;
   let n = 0;
   for (const r of rms) if (r > gate) { acc += r * r; n++; }
@@ -640,7 +647,105 @@ const measureTake = (file) => {
     peak: dbOf(peak),
     floor: dbOf(quiet[Math.floor(quiet.length * 0.1)]),
     sec: pcm.length / rate,
+    bands: withTone ? toneOf(pcm, rate) : null,
   };
+};
+
+// ---- tonal shape ----
+// Eight octave-ish bands, held as levels relative to the take's own average, so
+// the shape says how a take is coloured without saying how loud it was.
+const BANDS = [[100, 200], [200, 400], [400, 800], [800, 1600], [1600, 3200], [3200, 6400], [6400, 10000], [10000, 16000]];
+const BAND_HZ = BANDS.map(([lo, hi]) => Math.round(Math.sqrt(lo * hi)));
+const BAND_LABEL = ['100', '200', '400', '800', '1k6', '3k2', '6k4', '10k'];
+const TONE_N = 2048; // 43 ms at 48 kHz, 23 Hz per bin — resolves the lowest band
+// About a second of actual speech. Under that a take has not said enough for
+// its band average to describe a voice rather than a word: "Zero." is one
+// syllable, and its spectrum is that syllable's, not the microphone's. Such
+// takes get their level matched like any other and their tone left alone,
+// which is the only honest thing to do with a measurement you cannot make.
+const TONE_MIN_FRAMES = 48;
+
+// iterative radix-2 FFT, in place
+const fft = (re, im) => {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len;
+    const wr = Math.cos(ang);
+    const wi = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let cr = 1;
+      let ci = 0;
+      for (let k = 0; k < half; k++) {
+        const ar = re[i + k];
+        const ai = im[i + k];
+        const xr = re[i + k + half];
+        const xi = im[i + k + half];
+        const br = xr * cr - xi * ci;
+        const bi = xr * ci + xi * cr;
+        re[i + k] = ar + br;
+        im[i + k] = ai + bi;
+        re[i + k + half] = ar - br;
+        im[i + k + half] = ai - bi;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = ncr;
+      }
+    }
+  }
+};
+
+const toneOf = (pcm, rate) => {
+  const hop = TONE_N >> 1;
+  const w = new Float64Array(TONE_N);
+  for (let i = 0; i < TONE_N; i++) w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / TONE_N);
+  const frames = [];
+  let loudest = 0;
+  for (let s = 0; s + TONE_N <= pcm.length; s += hop) {
+    let acc = 0;
+    for (let i = 0; i < TONE_N; i++) acc += pcm[s + i] * pcm[s + i];
+    const r = Math.sqrt(acc / TONE_N);
+    if (r > loudest) loudest = r;
+    frames.push({s, r});
+  }
+  if (!frames.length) return null;
+  const gate = loudest * Math.pow(10, -GATE_DB / 20);
+  const psd = new Float64Array(TONE_N / 2 + 1);
+  const re = new Float64Array(TONE_N);
+  const im = new Float64Array(TONE_N);
+  let used = 0;
+  for (const f of frames) {
+    if (f.r <= gate) continue; // gaps between words carry no timbre
+    for (let i = 0; i < TONE_N; i++) {
+      re[i] = pcm[f.s + i] * w[i];
+      im[i] = 0;
+    }
+    fft(re, im);
+    for (let k = 0; k <= TONE_N / 2; k++) psd[k] += re[k] * re[k] + im[k] * im[k];
+    used++;
+  }
+  if (used < TONE_MIN_FRAMES) return null;
+  const bands = BANDS.map(([lo, hi]) => {
+    const k0 = Math.max(1, Math.ceil((lo * TONE_N) / rate));
+    const k1 = Math.min(TONE_N / 2, Math.floor((Math.min(hi, rate / 2) * TONE_N) / rate));
+    if (k1 < k0) return NaN;
+    let acc = 0;
+    for (let k = k0; k <= k1; k++) acc += psd[k];
+    return 10 * Math.log10(Math.max(acc / (k1 - k0 + 1) / used, 1e-20));
+  });
+  const valid = bands.filter(Number.isFinite);
+  if (!valid.length) return null;
+  const mean = valid.reduce((a, b) => a + b, 0) / valid.length;
+  return bands.map((b) => (Number.isFinite(b) ? b - mean : NaN));
 };
 
 // How far this take has to move to sit at the anchor. Clamped, because a lift
@@ -651,6 +756,101 @@ const anchorGain = (file) => {
   if (!Number.isFinite(m.level) || m.level <= DEAD_DBFS) return 0;
   return Math.max(-ANCHOR_MAX_DB, Math.min(ANCHOR_MAX_DB, ANCHOR_DBFS - m.level));
 };
+
+// ---- consistency across the read ----
+// Anchoring fixes a take against a fixed number. This fixes takes against each
+// other, which is the part you actually hear: a sentence is never wrong on its
+// own, only wrong next to the one before it.
+
+const DRIFT_WINDOW = 7; // takes either side; the baseline is the local house level
+const TONE_CLAMP = 4;   // dB per band. Past this a take is not mismatched, it is a different recording
+const BELL_SCALE = 0.7; // octave-wide bells at octave spacing overlap, so each asks for less than it wants
+const OUTLIER_DB = 4;
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const median = (v) => {
+  const s = v.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!s.length) return NaN;
+  const h = s.length >> 1;
+  return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+};
+const rollingMedian = (v, w) =>
+  v.map((_, i) => median(v.slice(Math.max(0, i - w), i + w + 1)));
+
+// Split each take's level into slow drift and per-take deviation, and correct
+// them separately.
+//
+//   base[i]  rolling median of the level, i.e. how loud this passage sits
+//   gain[i]  (target - base[i]) + a*(base[i] - level[i])
+//
+// At a=0 only the drift is removed: a section recorded on a different day is
+// brought into line while every deliberate emphasis inside it survives intact.
+// At a=1 every take lands on the target. The default sits near the top because
+// the spread that actually turns up in practice is capture gain and microphone
+// distance, not performance -- a reader does not intend seven decibels of
+// sentence-to-sentence variation.
+//
+// Tone is matched against the median of the whole read rather than a rolling
+// window. One video wants one timbre, and a rolling baseline would obligingly
+// follow the very drift we are here to remove.
+//
+// The tone default is deliberately gentler than the level default, and clamped.
+// Part of a take's band shape is the recording and part is simply the sentence:
+// a line with four sibilants really does carry more 10 kHz than one with none,
+// and pulling that toward the median dulls the line rather than matching the
+// microphone. At half strength into a 4 dB clamp the worst that costs is about
+// 2 dB on the brightest sentences, which buys a visibly tighter read.
+const planConsistency = (takes, s) => {
+  const levels = takes.map((t) => t.level);
+  const base = rollingMedian(levels, DRIFT_WINDOW);
+  const target = median(levels);
+  const toneBase = BANDS.map((_, b) => median(takes.map((t) => t.bands?.[b])));
+  return takes.map((t, i) => {
+    const dev = t.level - base[i];
+    const gain = Number.isFinite(t.level) ? target - base[i] + s.level * (base[i] - t.level) : 0;
+    const eq = BANDS.map((_, b) => {
+      const v = t.bands?.[b];
+      if (!Number.isFinite(v) || !Number.isFinite(toneBase[b])) return 0;
+      return clamp(-s.tone * (v - toneBase[b]), -TONE_CLAMP, TONE_CLAMP);
+    });
+    const toneDev = BANDS.map((_, b) => (Number.isFinite(t.bands?.[b]) ? t.bands[b] - toneBase[b] : 0));
+    const worst = toneDev.reduce((a, v, b) => (Math.abs(v) > Math.abs(toneDev[a]) ? b : a), 0);
+    // Hitting the clamp is the honest signal that this take is not merely
+    // coloured differently but recorded differently, and no EQ was going to
+    // talk it into the read.
+    return {gain, eq, dev, toneDev, worst, clamped: Math.abs(s.tone * toneDev[worst]) > TONE_CLAMP};
+  });
+};
+
+// What is still out of line once the corrections have been applied. Measured on
+// the exported audio, never predicted from the plan.
+//
+// Level only. Per-take tonal deviation looked like the obvious second test and
+// is not one: a take's band levels are dominated by which phonemes it happens
+// to contain, so a short line full of /s/ reads as 4 dB bright at 10 kHz no
+// matter how it was recorded. Flagging on it picks out sentences by their
+// wording, which tells you nothing you can act on -- you cannot re-record your
+// way out of the word "assist". Tone is reported for every take, and flagged
+// only where the correction hit the clamp.
+const residualsOf = (after) => {
+  const base = rollingMedian(after.map((t) => t.level), DRIFT_WINDOW);
+  const toneBase = BANDS.map((_, b) => median(after.map((t) => t.bands?.[b])));
+  return after.map((t, i) => {
+    const dev = t.level - base[i];
+    const toneDev = BANDS.map((_, b) => (Number.isFinite(t.bands?.[b]) ? t.bands[b] - toneBase[b] : 0));
+    const worst = toneDev.reduce((a, v, b) => (Math.abs(v) > Math.abs(toneDev[a]) ? b : a), 0);
+    return {dev, toneDev, worst, flagged: Math.abs(dev) > OUTLIER_DB};
+  });
+};
+
+// Corrective EQ as peaking bells. Not an FIR match: a bell chain adds no
+// latency, so a take comes out exactly as long as it went in and the manifest
+// timings stay true.
+const buildMatchEq = (eq) =>
+  eq
+    .map((g, b) => (Math.abs(g) < 0.3 ? null : `equalizer=f=${BAND_HZ[b]}:t=o:w=1:g=${(g * BELL_SCALE).toFixed(2)}`))
+    .filter(Boolean)
+    .join(',');
 
 const listMics = () => {
   const r = spawnSync('ffmpeg', ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], {
@@ -796,14 +996,73 @@ const stopRec = () => {
   }
 };
 
+// -1.0 dBFS. A ceiling to catch a stray plosive, not a mix stage: with the
+// takes levelled against each other almost nothing should reach it, and if a
+// lot of clips do, the report says so.
+const LIMIT_CEILING = 0.891;
+
+const spreadOf = (v) => {
+  const f = v.filter(Number.isFinite);
+  if (!f.length) return {min: NaN, max: NaN, spread: NaN, sd: NaN};
+  const mean = f.reduce((a, b) => a + b, 0) / f.length;
+  return {
+    min: Math.min(...f),
+    max: Math.max(...f),
+    spread: Math.max(...f) - Math.min(...f),
+    sd: Math.sqrt(f.reduce((a, x) => a + (x - mean) ** 2, 0) / f.length),
+  };
+};
+
 const finalize = async () => {
   finalizing = true;
   finalMsg = 'waiting for background cleaning…';
   await queueTail;
-  finalMsg = 'measuring loudness across the whole read…';
+
+  const takes = [];
+  for (let i = 0; i < lines.length; i++) {
+    finalMsg = `measuring ${i + 1}/${lines.length}…`;
+    try {
+      takes.push(measureTake(lines[i].clean, true));
+    } catch {
+      takes.push({level: -Infinity, peak: -Infinity, floor: -Infinity, sec: 0, bands: null});
+    }
+  }
+
+  // A silent take cannot be levelled, and lifting it only raises its noise
+  // floor into the mix. Say which lines they are and stop, rather than quietly
+  // exporting a hole in the voiceover.
+  const dead = takes.map((t, i) => i).filter((i) => !Number.isFinite(takes[i].level) || takes[i].level <= DEAD_DBFS);
+  if (dead.length)
+    throw new Error(
+      `${dead.length} take(s) have no signal — re-record: ` +
+        dead.slice(0, 4).map((i) => `line ${i + 1} "${lines[i].text.slice(0, 32)}"`).join(', ') +
+        (dead.length > 4 ? `, +${dead.length - 4} more` : '')
+    );
+
+  const plan = planConsistency(takes, settings);
+
+  // Correct first, then measure, then set the one gain that puts the read on
+  // target. The corrections change the loudness of the read by an amount no
+  // arithmetic on the old measurement can predict: BS.1770 gating drops
+  // anything more than 10 LU under the mean, so on a read whose takes came in
+  // 14 dB apart the "before" number describes only the loud half, while the
+  // corrected read is uniform and nothing gets gated at all. Float32 in
+  // between, so a take that has been lifted cannot clip on its way through.
   fs.mkdirSync(TMP_DIR, {recursive: true});
+  const stage = [];
+  for (let i = 0; i < lines.length; i++) {
+    finalMsg = `matching ${i + 1}/${lines.length}…`;
+    const tmp = path.join(TMP_DIR, `s${String(i + 1).padStart(3, '0')}.wav`);
+    const af = [`volume=${plan[i].gain.toFixed(3)}dB`, settings.tone > 0 ? buildMatchEq(plan[i].eq) : '']
+      .filter(Boolean)
+      .join(',');
+    await run('ffmpeg', ['-hide_banner', '-y', '-i', lines[i].clean, '-af', af, '-c:a', 'pcm_f32le', tmp]);
+    stage.push(tmp);
+  }
+
+  finalMsg = 'measuring loudness across the whole read…';
   const listFile = path.join(TMP_DIR, 'concat.txt');
-  fs.writeFileSync(listFile, lines.map((l) => `file '${l.clean.replace(/\\/g, '/')}'`).join('\n'));
+  fs.writeFileSync(listFile, stage.map((f) => `file '${f.replace(/\\/g, '/')}'`).join('\n'));
   const res = spawnSync(
     'ffmpeg',
     ['-hide_banner', '-f', 'concat', '-safe', '0', '-i', listFile, '-af', 'loudnorm=print_format=json', '-f', 'null', '-'],
@@ -811,26 +1070,107 @@ const finalize = async () => {
   );
   const m = (res.stderr ?? '').match(/"input_i"\s*:\s*"(-?[\d.]+)"/);
   if (!m) throw new Error('could not measure loudness');
-  const gainDb = settings.lufs - Number(m[1]);
+  const globalDb = settings.lufs - Number(m[1]);
+
   fs.rmSync(OUT_DIR, {recursive: true, force: true});
   fs.mkdirSync(OUT_DIR, {recursive: true});
   const manifest = [];
   for (let i = 0; i < lines.length; i++) {
-    finalMsg = `normalizing ${i + 1}/${lines.length} (${gainDb.toFixed(1)} dB)…`;
+    finalMsg = `levelling ${i + 1}/${lines.length}…`;
     const id = String(i + 1).padStart(3, '0');
     const out = path.join(OUT_DIR, `${id}.wav`);
     await run('ffmpeg', [
       '-hide_banner', '-y',
-      '-i', lines[i].clean,
-      '-af', `volume=${gainDb.toFixed(3)}dB,alimiter=limit=0.84:level=disabled`,
+      '-i', stage[i],
+      '-af', `volume=${globalDb.toFixed(3)}dB,alimiter=limit=${LIMIT_CEILING}:level=disabled`,
+      '-c:a', 'pcm_s16le',
       out,
     ]);
     manifest.push({src: `${id}.wav`, part: lines[i].part, text: lines[i].text, sec: Number(ffprobeDuration(out).toFixed(3))});
   }
   fs.writeFileSync(path.join(OUT_DIR, 'vo-manifest.json'), JSON.stringify(manifest, null, 2));
+
+  // How hard the limiter had to work, read off the staged audio before it is
+  // thrown away. Counting clips that merely touch the ceiling says nothing --
+  // at -16 LUFS most of them will -- whereas the depth says whether it is
+  // catching plosives or flattening the read.
+  const limitDepth = stage.map((f) => {
+    try {
+      return Math.max(0, measureTake(f).peak + globalDb - dbOf(LIMIT_CEILING));
+    } catch {
+      return 0;
+    }
+  });
   fs.rmSync(TMP_DIR, {recursive: true, force: true});
+
+  // Measure what was actually written rather than trusting the plan, and keep
+  // the numbers next to the audio. The flagged lines are the useful part: a
+  // take that is still off after correction is one to re-record, not to EQ.
+  finalMsg = 'verifying…';
+  const after = manifest.map((e) => measureTake(path.join(OUT_DIR, e.src), true));
+  const resid = residualsOf(after);
+  const before = spreadOf(takes.map((t) => t.level));
+  const now = spreadOf(after.map((t) => t.level));
+  const touched = limitDepth.filter((d) => d > 0.05).sort((a, b) => a - b);
+  const limMedian = touched.length ? touched[touched.length >> 1] : 0;
+  const limMax = touched.length ? touched[touched.length - 1] : 0;
+  const flagged = resid.map((r, i) => ({r, i})).filter((x) => x.r.flagged || plan[x.i].clamped);
+  // how far apart the takes sit tonally, averaged over the bands
+  const toneSd = (set) => {
+    const per = BANDS.map((_, b) => spreadOf(set.map((t) => t.bands?.[b])).sd).filter(Number.isFinite);
+    return per.length ? per.reduce((a, b) => a + b, 0) / per.length : NaN;
+  };
+
+  fs.writeFileSync(
+    path.join(OUT_DIR, 'consistency.json'),
+    JSON.stringify(
+      {
+        target: settings.lufs,
+        levelMatch: settings.level,
+        toneMatch: settings.tone,
+        levelSpreadBefore: Number(before.spread.toFixed(2)),
+        levelSpreadAfter: Number(now.spread.toFixed(2)),
+        levelSdBefore: Number(before.sd.toFixed(2)),
+        levelSdAfter: Number(now.sd.toFixed(2)),
+        toneSdBefore: Number(toneSd(takes).toFixed(2)),
+        toneSdAfter: Number(toneSd(after).toFixed(2)),
+        limiterTouched: touched.length,
+        limiterMedianDb: Number(limMedian.toFixed(2)),
+        limiterMaxDb: Number(limMax.toFixed(2)),
+        globalGainDb: Number(globalDb.toFixed(2)),
+        bands: BAND_LABEL,
+        takes: manifest.map((e, i) => ({
+          src: e.src,
+          text: e.text,
+          levelBefore: Number(takes[i].level.toFixed(2)),
+          levelAfter: Number(after[i].level.toFixed(2)),
+          gain: Number(plan[i].gain.toFixed(2)),
+          eq: plan[i].eq.map((g) => Number(g.toFixed(2))),
+          // deviation from the read, as exported — this is what "flagged" means
+          levelDev: Number(resid[i].dev.toFixed(2)),
+          limiterDb: Number(limitDepth[i].toFixed(2)),
+          worstBand: after[i].bands ? BAND_LABEL[resid[i].worst] : null,
+          worstBandDev: after[i].bands ? Number(resid[i].toneDev[resid[i].worst].toFixed(2)) : null,
+          flagged: resid[i].flagged || plan[i].clamped,
+          why: resid[i].flagged ? 'level' : plan[i].clamped ? 'tone clamped' : '',
+        })),
+      },
+      null,
+      2
+    )
+  );
+
   const total = manifest.reduce((s, x) => s + x.sec, 0);
-  finalMsg = `done. ${manifest.length} clips in final/ (${(total / 60).toFixed(1)} min of speech), manifest written.`;
+  finalMsg =
+    `done. ${manifest.length} clips in final/ (${(total / 60).toFixed(1)} min). ` +
+    `Level spread ${before.spread.toFixed(1)} → ${now.spread.toFixed(1)} dB, ` +
+    `tone ±${toneSd(takes).toFixed(1)} → ±${toneSd(after).toFixed(1)} dB. ` +
+    `Limiter on ${touched.length} clip(s), median ${limMedian.toFixed(1)} dB, max ${limMax.toFixed(1)} dB. ` +
+    (flagged.length
+      ? `${flagged.length} take(s) still off the read — see consistency.json: ` +
+        flagged.slice(0, 3).map(({i}) => `line ${i + 1}`).join(', ') +
+        (flagged.length > 3 ? `, +${flagged.length - 3} more` : '')
+      : 'nothing flagged.');
   finalizing = false;
 };
 
@@ -1005,6 +1345,8 @@ const server = http.createServer((req, res) => {
         presence: num(s.presence, 0, 5, DEFAULTS.presence),
         compress: Boolean(s.compress),
         lufs: num(s.lufs, -20, -13, DEFAULTS.lufs),
+        level: num(s.level, 0, 1, DEFAULTS.level),
+        tone: num(s.tone, 0, 1, DEFAULTS.tone),
       };
       saveCfg();
       json(res, {ok: true, settings});
@@ -1421,6 +1763,7 @@ const HTML = /* html */ `<!doctype html>
   #settings .field label span { color:var(--bone); font-variant-numeric:tabular-nums; }
   #settings .field input[type=range] { width:100%; accent-color:var(--teal); margin:0; }
   #settings .field.check label { justify-content:flex-start; gap:10px; align-items:center; margin:0; color:var(--bone); cursor:pointer; }
+  #settings .hint { font-size:11.5px; line-height:1.5; color:var(--faint); margin:-6px 0 16px; }
   #settings .field.check input { accent-color:var(--teal); width:15px; height:15px; }
   #settings .row { display:flex; gap:12px; }
   #settings .note { font-size:12.5px; color:var(--faint); max-width:480px; text-align:center; line-height:1.8; }
@@ -1482,6 +1825,9 @@ const HTML = /* html */ `<!doctype html>
     <div class="field"><label>Presence EQ <span id="v_presence"></span></label><input type="range" id="s_presence" min="0" max="5" step="0.5"></div>
     <div class="field check"><label><input type="checkbox" id="s_comp"> compression 3:1</label></div>
     <div class="field"><label>Loudness target <span id="v_lufs"></span></label><input type="range" id="s_lufs" min="-20" max="-13" step="1"></div>
+    <div class="field"><label>Level match <span id="v_level"></span></label><input type="range" id="s_level" min="0" max="1" step="0.05"></div>
+    <div class="field"><label>Tone match <span id="v_tone"></span></label><input type="range" id="s_tone" min="0" max="1" step="0.05"></div>
+    <div class="hint">At 0% only slow drift between sittings is corrected and every deliberate emphasis survives. At 100% every take lands on the same level and the same tonal balance. Applied at Finalize, so changing these needs no re-clean.</div>
   </div>
   <div class="row">
     <button class="btn teal" id="ssave">save</button>
@@ -2061,14 +2407,17 @@ function updSettingsLabels() {
   $('v_deess').textContent = $('s_deess').value;
   $('v_presence').textContent = '+' + $('s_presence').value + ' dB';
   $('v_lufs').textContent = $('s_lufs').value + ' LUFS';
+  $('v_level').textContent = Math.round($('s_level').value * 100) + '%';
+  $('v_tone').textContent = Math.round($('s_tone').value * 100) + '%';
 }
-['s_noise','s_deess','s_presence','s_lufs'].forEach(id => { $(id).oninput = updSettingsLabels; });
+['s_noise','s_deess','s_presence','s_lufs','s_level','s_tone'].forEach(id => { $(id).oninput = updSettingsLabels; });
 
 function openSettings() {
   if (!S || !S.settings) return;
   const st = S.settings;
   $('s_noise').value = st.noise; $('s_pf').checked = st.postfilter; $('s_deess').value = st.deess;
   $('s_presence').value = st.presence; $('s_comp').checked = st.compress; $('s_lufs').value = st.lufs;
+  $('s_level').value = st.level; $('s_tone').value = st.tone;
   updSettingsLabels();
   $('settings').style.display = 'flex';
 }
@@ -2077,6 +2426,7 @@ async function saveSettings(reclean) {
   const settings = {
     noise: +$('s_noise').value, postfilter: $('s_pf').checked, deess: +$('s_deess').value,
     presence: +$('s_presence').value, compress: $('s_comp').checked, lufs: +$('s_lufs').value,
+    level: +$('s_level').value, tone: +$('s_tone').value,
   };
   const r = await api('/api/settings', {method:'POST', body: JSON.stringify({settings})});
   if (r.error) { toast(r.error, 'err'); return; }

@@ -10,7 +10,7 @@ I built this because I record narration for my own videos and got tired of the r
 
 The app is a single Node file that runs a local server and opens a page in your browser. Your script shows up as a teleprompter with a sidebar listing every line. Press space, read the line, press space again. The take is saved and a background worker starts cleaning it while you move on to the next line.
 
-When every line has a take, press Finalize. It measures loudness across the entire read (all clips concatenated, not per clip, so quiet sentences don't get pumped up against loud ones), applies one uniform gain to hit -16 LUFS, and writes the final clips plus a manifest with the exact duration of each one.
+When every line has a take, press Finalize. It matches the takes against each other, puts the whole read on -16 LUFS, and writes the final clips plus a manifest with the exact duration of each one.
 
 The raw captures are never touched. If you ever want to reprocess with different settings, they're all still there.
 
@@ -23,15 +23,28 @@ Per take, in order:
 | Stage | Purpose |
 |---|---|
 | DeepFilterNet | deep learning denoise and dereverb |
+| Anchor to -20 dBFS | put every take at one level before anything judges it |
 | High-pass at 70 Hz | rumble, desk thumps |
 | De-esser | sibilance |
 | EQ | cut 300 Hz boxiness, small presence lift at 4.2 kHz, air above 9 kHz |
 | Compressor 3:1 | evens the performance out |
 | Silence trim | clean head and tail |
 
-Finalize then applies the measured uniform gain with a true-peak limiter.
+The anchor is there because everything under it keys off an absolute threshold. An unanchored take is not just quieter, it is different material: at -27 dBFS the compressor never reaches its -20 dB threshold and does nothing, at -13 dBFS it rides the whole line, and the limiter at the end then clamps the loud takes and leaves the quiet ones alone. That is how a level difference at the microphone turns into a *tone* difference in the export, which no amount of gain riding afterwards will undo. The sidebar shows the lift whenever it exceeds a decibel, which reads as "you drifted off the microphone" while a retake is still one keypress away.
 
-All of this is tunable from the settings panel in the app: how much noise to remove (DeepFilterNet's attenuation limit, so you can keep some natural room instead of full suppression), an optional post-filter for the gaps between words, de-esser strength, presence EQ, compression on or off, and the loudness target. Because raw takes are never modified, changing settings comes with a re-clean button that reprocesses everything you've already recorded.
+## Matching the takes to each other
+
+Anchoring fixes a take against a number. Finalize fixes the takes against each other, which is the part you actually hear — a sentence is never wrong on its own, only wrong next to the one before it.
+
+It measures every take, splits the result into slow drift and per-take deviation, and corrects them separately. The **level match** slider says how much of the per-take part to remove. At 0% only the drift goes: a section recorded on a different day is brought into line while every deliberate emphasis inside it survives. At 100% every take lands on the same level. The default sits high, because the spread that actually turns up is capture gain and microphone distance rather than performance — nobody intends seven decibels of sentence-to-sentence variation.
+
+The **tone match** slider does the same for timbre, in eight bands against the median of the whole read, as peaking bells so no take changes length. It defaults gentler and is clamped at 4 dB, because part of a take's band shape is the recording and part is just the sentence: a line with four sibilants really does carry more 10 kHz than one with none. Takes with under a second of speech in them are left alone entirely — "Zero." is one syllable, and its spectrum is that syllable's, not the microphone's.
+
+Both are applied at Finalize, so changing them costs a re-finalize and never a re-clean.
+
+Then it measures what it actually wrote and puts the numbers in `final/consistency.json`, along with the takes still out of line afterwards. Those are the useful ones: a take that survives the matching is one to re-record, not one to EQ harder.
+
+All of this is tunable from the settings panel in the app: how much noise to remove (DeepFilterNet's attenuation limit, so you can keep some natural room instead of full suppression), an optional post-filter for the gaps between words, de-esser strength, presence EQ, compression on or off, the loudness target, and the level and tone match strengths. Because raw takes are never modified, changing settings comes with a re-clean button that reprocesses everything you've already recorded.
 
 DeepFilterNet is a hard requirement. The app downloads the binary automatically on first start (about 26 MB, one time) and won't run without it, so every take gets the real model rather than silently degrading to a worse denoiser.
 
@@ -83,8 +96,9 @@ Each project lives in its own folder:
 projects/<name>/script.json                     the lines/scenes
 projects/<name>/takes/<Part>/<NN>/raw_tK.wav    raw captures, never modified
 projects/<name>/takes/<Part>/<NN>/clean_tK.wav  cleaned takes
-projects/<name>/final/NNN.wav                    finalized, loudness-matched clips
+projects/<name>/final/NNN.wav                    finalized, matched clips
 projects/<name>/final/vo-manifest.json           per-clip durations and text
+projects/<name>/final/consistency.json           what was measured, corrected and flagged
 ```
 
 The `takes/` folder is your working set — every take you record and clean. The `final/` folder is only written when you press Finalize, and holds the finished, loudness-matched clips ready to drop into an edit.
