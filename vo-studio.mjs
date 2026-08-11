@@ -751,10 +751,16 @@ const toneOf = (pcm, rate) => {
 // How far this take has to move to sit at the anchor. Clamped, because a lift
 // larger than ANCHOR_MAX_DB means the take is broken rather than quiet and all
 // the gain would do is raise its noise floor into the mix.
+// A take that cannot be measured is still a take. Failing to read it means
+// leaving the level alone, never losing the recording.
 const anchorGain = (file) => {
-  const m = measureTake(file);
-  if (!Number.isFinite(m.level) || m.level <= DEAD_DBFS) return 0;
-  return Math.max(-ANCHOR_MAX_DB, Math.min(ANCHOR_MAX_DB, ANCHOR_DBFS - m.level));
+  try {
+    const m = measureTake(file);
+    if (!Number.isFinite(m.level) || m.level <= DEAD_DBFS) return 0;
+    return Math.max(-ANCHOR_MAX_DB, Math.min(ANCHOR_MAX_DB, ANCHOR_DBFS - m.level));
+  } catch {
+    return 0;
+  }
 };
 
 // ---- consistency across the read ----
@@ -926,8 +932,11 @@ const queueClean = (L, k) => {
         selected[key] = k;
         saveSel();
         fs.copyFileSync(clean, L.clean);
-        const m = measureTake(L.clean);
-        doneInfo.set(key, {sec: ffprobeDuration(L.clean), peak: m.peak.toFixed(1), lift});
+        let peak = '?';
+        try {
+          peak = measureTake(L.clean).peak.toFixed(1);
+        } catch {} // the audio is written and good; only the readout is missing
+        doneInfo.set(key, {sec: ffprobeDuration(L.clean), peak, lift});
         status.set(key, 'done');
       }
     } catch (e) {
