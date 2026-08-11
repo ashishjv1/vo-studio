@@ -114,9 +114,23 @@ const ensureDF = async () => {
 // can, lower values mix the original room back in, 0 skips denoising.
 const DEFAULTS = {noise: 100, postfilter: false, deess: 0.32, presence: 2.5, compress: true, lufs: -16};
 
+// Every take is anchored to this gated speech level before the de-esser,
+// compressor and silence trim see it. All three key off absolute thresholds,
+// so an unanchored chain treats a quiet take and a loud one as different
+// material: at -27 dBFS the 3:1 compressor never reaches its -20 dB threshold
+// and does nothing at all, at -13 dBFS it rides the whole line, and the
+// finalize limiter then clamps the loud takes and leaves the quiet ones alone.
+// That is how a level difference at the microphone becomes a *tone* difference
+// in the export, which no amount of gain riding afterwards can undo. Anchoring
+// first makes every later stage do the same job to every take.
+const ANCHOR_DBFS = -20;
+const ANCHOR_MAX_DB = 24; // beyond this a take is broken, not quiet — lifting it only raises the floor
+const DEAD_DBFS = -55;
+
 // finishing chain applied after denoise, ends with head/tail silence trim
-const buildFinish = (s) =>
+const buildFinish = (s, anchorDb = 0) =>
   [
+    Math.abs(anchorDb) > 0.05 ? `volume=${anchorDb.toFixed(3)}dB` : null,
     'highpass=f=70',
     s.deess > 0 ? `deesser=i=${s.deess}` : null,
     'equalizer=f=300:t=q:w=1.5:g=-2',
@@ -547,6 +561,97 @@ const ffprobeDuration = (file) => {
   return Number(r.stdout.trim());
 };
 
+// ---- take measurement ----
+// Reading the WAV here rather than shelling out to ffmpeg: takes are a few
+// seconds of 16-bit mono, and the numbers we need are ones volumedetect and
+// loudnorm will not give us — a speech level that stays honest on a two-second
+// line, and a tonal shape to compare takes against each other.
+
+const readMono16 = (file) => {
+  const b = fs.readFileSync(file);
+  if (b.length < 44 || b.toString('latin1', 0, 4) !== 'RIFF' || b.toString('latin1', 8, 12) !== 'WAVE')
+    throw new Error(`${path.basename(file)} is not a WAV`);
+  let pos = 12;
+  let fmt = null;
+  let data = null;
+  while (pos + 8 <= b.length) {
+    const id = b.toString('latin1', pos, pos + 4);
+    const size = b.readUInt32LE(pos + 4);
+    const body = pos + 8;
+    if (id === 'fmt ') fmt = {channels: b.readUInt16LE(body + 2), rate: b.readUInt32LE(body + 4), bits: b.readUInt16LE(body + 14)};
+    else if (id === 'data') {
+      data = b.subarray(body, Math.min(b.length, body + size));
+      break;
+    }
+    pos = body + size + (size & 1); // chunks are word aligned
+  }
+  if (!fmt || !data) throw new Error(`${path.basename(file)} has no fmt/data chunk`);
+  if (fmt.bits !== 16) throw new Error(`${path.basename(file)} is ${fmt.bits}-bit, expected 16`);
+  const ch = Math.max(1, fmt.channels);
+  const n = Math.floor(data.length / 2 / ch);
+  const pcm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let c = 0; c < ch; c++) s += data.readInt16LE((i * ch + c) * 2);
+    pcm[i] = s / ch / 32768;
+  }
+  return {pcm, rate: fmt.rate};
+};
+
+const GATE_DB = 20; // windows this far under the loudest are silence, not speech
+const WIN_SEC = 0.02;
+const dbOf = (v) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
+
+// RMS per 20 ms window, plus the gate threshold that separates speech from the
+// trimmed edges and the gaps between words.
+const windowRms = (pcm, rate) => {
+  const win = Math.max(1, Math.round(rate * WIN_SEC));
+  const nw = Math.floor(pcm.length / win);
+  const rms = new Float64Array(nw);
+  let loudest = 0;
+  for (let w = 0; w < nw; w++) {
+    let acc = 0;
+    for (let i = w * win; i < (w + 1) * win; i++) acc += pcm[i] * pcm[i];
+    rms[w] = Math.sqrt(acc / win);
+    if (rms[w] > loudest) loudest = rms[w];
+  }
+  return {rms, win, gate: loudest * Math.pow(10, -GATE_DB / 20)};
+};
+
+// Gated speech level in dBFS. Deliberately not integrated LUFS: BS.1770 gating
+// wants three seconds of material and a good third of these takes are shorter
+// than that, so the standard measurement would be least trustworthy on exactly
+// the short lines that drift the most.
+const measureTake = (file) => {
+  const {pcm, rate} = readMono16(file);
+  const {rms, gate} = windowRms(pcm, rate);
+  if (!rms.length) return {level: -Infinity, peak: -Infinity, floor: -Infinity, sec: 0};
+  let acc = 0;
+  let n = 0;
+  for (const r of rms) if (r > gate) { acc += r * r; n++; }
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const a = Math.abs(pcm[i]);
+    if (a > peak) peak = a;
+  }
+  const quiet = Array.from(rms).sort((a, b) => a - b);
+  return {
+    level: n ? dbOf(Math.sqrt(acc / n)) : -Infinity,
+    peak: dbOf(peak),
+    floor: dbOf(quiet[Math.floor(quiet.length * 0.1)]),
+    sec: pcm.length / rate,
+  };
+};
+
+// How far this take has to move to sit at the anchor. Clamped, because a lift
+// larger than ANCHOR_MAX_DB means the take is broken rather than quiet and all
+// the gain would do is raise its noise floor into the mix.
+const anchorGain = (file) => {
+  const m = measureTake(file);
+  if (!Number.isFinite(m.level) || m.level <= DEAD_DBFS) return 0;
+  return Math.max(-ANCHOR_MAX_DB, Math.min(ANCHOR_MAX_DB, ANCHOR_DBFS - m.level));
+};
+
 const listMics = () => {
   const r = spawnSync('ffmpeg', ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], {
     encoding: 'utf8',
@@ -609,7 +714,10 @@ const queueClean = (L, k) => {
         await run(DF_EXE, [...dfArgs, take]); // overwrites take.wav in place
       }
       const clean = path.join(job, 'clean.wav');
-      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings), clean]);
+      // measured on the denoised take, so the anchor reflects the voice rather
+      // than whatever room noise the model just removed
+      const lift = anchorGain(take);
+      await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings, lift), clean]);
       // the take may have been deleted while this job was in the queue
       if (latestJob.get(key) === id && fs.existsSync(rawTake(L, k))) {
         fs.copyFileSync(clean, cleanTake(L, k));
@@ -618,9 +726,8 @@ const queueClean = (L, k) => {
         selected[key] = k;
         saveSel();
         fs.copyFileSync(clean, L.clean);
-        const vd = await run('ffmpeg', ['-hide_banner', '-i', L.clean, '-af', 'volumedetect', '-f', 'null', '-']);
-        const peak = vd.match(/max_volume:\s*(-?[\d.]+)/)?.[1] ?? '?';
-        doneInfo.set(key, {sec: ffprobeDuration(L.clean), peak});
+        const m = measureTake(L.clean);
+        doneInfo.set(key, {sec: ffprobeDuration(L.clean), peak: m.peak.toFixed(1), lift});
         status.set(key, 'done');
       }
     } catch (e) {
@@ -1849,7 +1956,13 @@ function render() {
   let meta = '';
   if (L.st === 'cleaning') meta = 'cleaning…';
   else if (L.st && L.st.startsWith('error')) meta = '<span class="err">' + L.st + '</span>';
-  else if (L.has) meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + ' s · peak ' + L.info.peak + ' dB' : '') + '</span>';
+  else if (L.has) {
+    // the lift is how far the anchor had to move this take; a big one means you
+    // drifted off the microphone, which is worth knowing while you can retake it
+    var lift = L.info && typeof L.info.lift === 'number' && Math.abs(L.info.lift) >= 1
+      ? ' · lift ' + (L.info.lift > 0 ? '+' : '') + L.info.lift.toFixed(1) + ' dB' : '';
+    meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + ' s · peak ' + L.info.peak + ' dB' + lift : '') + '</span>';
+  }
   else meta = 'no take yet';
   $('meta').innerHTML = meta;
   // one chip per take, newest last; the selected one is what finalize uses
