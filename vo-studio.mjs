@@ -213,21 +213,36 @@ const parseScriptText = (text) => {
   const flat = [];
   let part = 'Script';
   const source = text.split(/\r?\n/);
-  const hasPartSections = source.some((l) => /^#{1,6}\s+PART\s+\d+\b/i.test(l.trim()));
+  // "PART 2a" and "PART 3.1" are part headings too. Requiring a word boundary
+  // straight after the digits meant a lettered heading was not recognised as a
+  // part, fell through to the generic-heading branch, and silently ENDED the
+  // parse. A 106 beat script imported its first 26 sentences and reported
+  // success. Suffix is optional, so plain "PART 4" is unaffected.
+  const hasPartSections = source.some((l) => /^#{1,6}\s+PART\s+\d+[\w.]*\b/i.test(l.trim()));
   let insideParts = !hasPartSections;
   for (const rawLine of source) {
     let line = rawLine.trim();
     if (!line) continue;
     if (hasPartSections && insideParts && /^-{3,}$/.test(line)) break;
     const md = line.match(/^#{1,6}\s+(.+)$/);
-    const partHeading = line.match(/^#{1,6}\s+(PART\s+\d+\b.*)$/i);
+    // Must stay in step with hasPartSections above. If this one is stricter,
+    // a heading is detected as "parts exist" but not as "this is a part", and
+    // the branch below breaks out of the parse and drops the rest of the file.
+    const partHeading = line.match(/^#{1,6}\s+(PART\s+\d+[\w.]*\b.*)$/i);
     if (hasPartSections && md) {
       if (partHeading) {
         insideParts = true;
         part = partHeading[1].trim();
         continue;
       }
-      if (insideParts) break;
+      if (insideParts) {
+        // Stopping here is deliberate: a non-part heading after the parts have
+        // started is production notes, not narration. But stopping SILENTLY is
+        // not. Record where and how much, so the caller can say so.
+        flat.skipped = source.length - source.indexOf(rawLine) - 1;
+        flat.stoppedAt = line;
+        break;
+      }
       continue;
     }
     if (!insideParts) continue;
@@ -1332,6 +1347,11 @@ const server = http.createServer((req, res) => {
           ok: true,
           count: merged.flat.length,
           ...merged.stats,
+          // Surfaced so a partial import cannot look like a clean one. It used
+          // to report ok with no other signal, which reads as "your script is
+          // short" rather than "the importer stopped early".
+          stoppedAt: flat.stoppedAt ?? null,
+          skippedLines: flat.skipped ?? 0,
           backup: backup ? path.relative(ROOT, backup) : null,
         });
       } catch (e) {
@@ -2200,7 +2220,19 @@ async function doImport(text) {
   }
   const r = await api('/api/import', {method:'POST', body: JSON.stringify({text})});
   if (r.error) { toast(r.error, 'err'); return; }
+  // A partial import is the failure mode that costs the most, because it looks
+  // like success and only shows up as a script that seems too short. Say it
+  // first, say it loudly, and say exactly which line stopped the parse.
+  if (r.stoppedAt) {
+    await tell('Imported only part of that script',
+      'Parsing stopped at this line:\\n\\n' + r.stoppedAt + '\\n\\n' +
+      r.skippedLines + ' further lines were not read.\\n\\n' +
+      'Everything after a heading that is not a PART heading is treated as ' +
+      'production notes and ignored. Rename that heading, or move it above the ' +
+      'first PART heading, then import again.');
+  }
   await tell('Revision merged',
+    r.count + ' lines imported\\n' +
     r.preservedRecorded + ' recorded lines preserved\\n' +
     r.created + ' new or edited lines to record\\n' +
     r.removedRecorded + ' recorded lines no longer in the script (WAVs kept)\\n\\n' +
