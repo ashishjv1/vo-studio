@@ -11,3 +11,9 @@ script.json
 # binaries, download deep-filter from the DeepFilterNet releases page
 deep-filter*
 tools/
+
+# desktop build. The portable exe is ~100 MB and is rebuilt from source with
+# "npm run desktop:pack", so it is a build artifact, not something to track.
+node_modules/
+desktop-dist/
+VO-Studio-*-portable.exe

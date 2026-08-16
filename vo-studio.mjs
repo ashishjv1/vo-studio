@@ -17,14 +17,18 @@
 //   final/vo-manifest.json    per-clip durations in script order
 
 import {spawn, spawnSync} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const WORK = process.cwd();
-const APP_VERSION = '2.0.0';
+// The desktop shell points this at its portable data directory. The browser
+// launcher keeps the original current-working-directory behavior.
+const WORK = process.env.VO_STUDIO_WORK_DIR || process.cwd();
+const APP_VERSION = '2.3.0';
+const REQUEST_TOKEN = randomBytes(32).toString('hex');
 
 const arg = (name, dflt) => {
   const i = process.argv.indexOf(name);
@@ -61,6 +65,34 @@ const writeJsonAtomic = (file, value) => {
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
   fs.renameSync(tmp, file);
+};
+
+// Deletion in a recording tool should be recoverable. Move source material to
+// a per-project trash batch; derived selected copies can then be rebuilt from
+// the remaining take versions. Renaming stays on the same volume and is
+// effectively instantaneous even for large WAV folders.
+const moveToTrash = (label, sources) => {
+  const existing = sources.filter((source) => source && fs.existsSync(source));
+  if (!existing.length) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safe = String(label).replace(/[^\w.-]+/g, '-').replace(/^-|-$/g, '') || 'item';
+  const batch = path.join(ROOT, '.trash', `${stamp}-${safe}`);
+  fs.mkdirSync(batch, {recursive: true});
+  for (const source of existing) {
+    let dest = path.join(batch, path.basename(source));
+    for (let n = 2; fs.existsSync(dest); n++) {
+      const ext = path.extname(source);
+      dest = path.join(batch, `${path.basename(source, ext)}-${n}${ext}`);
+    }
+    try {
+      fs.renameSync(source, dest);
+    } catch (error) {
+      if (error.code !== 'EXDEV') throw error;
+      fs.cpSync(source, dest, {recursive: true});
+      fs.rmSync(source, {recursive: true, force: true});
+    }
+  }
+  return batch;
 };
 const listProjects = () => {
   if (!fs.existsSync(PROJECTS_DIR)) return [];
@@ -908,7 +940,47 @@ let recIdx = null;
 let recProc = null;
 let recStart = 0;
 let finalizing = false;
+let finalizeTask = null;
 let finalMsg = '';
+
+// A microphone muted on the device keeps streaming: Windows still reports it
+// unmuted and at volume, ffmpeg still writes a file of the right length, and
+// every sample in it is zero. Nothing upstream of the samples can tell you, so
+// the level is the only honest signal and the studio has to show it. A muted
+// capture peaks at -90 dBFS (one bit of dither); a live microphone in a silent
+// room still peaks near -65. The line between them is wide, so put it well
+// clear of both rather than anywhere near a judgement about "quiet".
+const NO_SIGNAL_DBFS = -80;
+const MIC_CHECK_SEC = 1.2;
+let recLevel = null;   // live peak dBFS while recording, null when not
+let micStatus = null;  // {peak, ok, device, at} from the last standalone check
+let micChecking = false;
+
+// Peak level of whatever the device is producing right now. Runs on boot, on a
+// device change, and on demand, so a muted microphone is visible before a take
+// is read rather than after.
+const micCheck = async () => {
+  if (!device || recProc || micChecking) return micStatus;
+  micChecking = true;
+  const probe = path.join(TMP_DIR, `miccheck-${Date.now()}.wav`);
+  try {
+    fs.mkdirSync(TMP_DIR, {recursive: true});
+    await run('ffmpeg', [
+      '-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50',
+      '-i', `audio=${device}`, '-t', String(MIC_CHECK_SEC), '-ar', '48000', '-ac', '1', probe,
+    ]);
+    const peak = measureTake(probe).peak;
+    micStatus = {peak: Number.isFinite(peak) ? peak : -Infinity, ok: Number.isFinite(peak) && peak > NO_SIGNAL_DBFS, device, at: Date.now()};
+  } catch (e) {
+    // Failing to open the device is its own answer, and a different one from
+    // silence: say so rather than reporting a mute that was never established.
+    micStatus = {peak: null, ok: null, device, at: Date.now(), error: e.message.split('\n')[0]};
+  } finally {
+    fs.rmSync(probe, {force: true});
+    micChecking = false;
+  }
+  return micStatus;
+};
 
 let jobSeq = 0;
 const latestJob = new Map();
@@ -939,6 +1011,16 @@ const queueClean = (L, k) => {
       // than whatever room noise the model just removed
       const lift = anchorGain(take);
       await run('ffmpeg', ['-hide_banner', '-y', '-i', take, '-af', buildFinish(settings, lift), clean]);
+      // A take with no voice in it survives every stage above and arrives here
+      // as a header with no samples: the trim at the end of the chain finds
+      // nothing above its threshold and removes the lot. Adopting that file
+      // would publish a silent take as a finished one — a ✓ on the line, a
+      // player with nothing to play, and a duration of NaN that the page then
+      // has to render. Refuse it here instead, and say what it means. The raw
+      // recording is left where it is, so nothing is lost.
+      const cleanSec = ffprobeDuration(clean);
+      if (!Number.isFinite(cleanSec) || cleanSec <= 0)
+        throw new Error('take is silent — nothing survived the finishing chain; check the microphone is not muted');
       // the take may have been deleted while this job was in the queue
       if (latestJob.get(key) === id && fs.existsSync(rawTake(L, k))) {
         fs.copyFileSync(clean, cleanTake(L, k));
@@ -972,23 +1054,60 @@ const startRec = (idx) => {
   fs.mkdirSync(L.dir, {recursive: true});
   recIdx = idx;
   recStart = Date.now();
+  recLevel = null;
   const out = rawTake(L, k);
+  // Two outputs off one capture: the take itself, and a meter. The meter costs
+  // nothing (it encodes to null) and it is the only way to see a dead
+  // microphone while there is still time to do something about it.
+  //
+  // The levels have to come back on stderr. Sending them to stdout instead
+  // looks tidier but ffmpeg block-buffers a stdout pipe, so the whole run
+  // arrives in one flush when the process exits — a meter that reports the
+  // take only once it is over. ffmpeg's log is flushed as it goes.
   const proc = spawn(
     'ffmpeg',
-    ['-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`, '-ar', '48000', '-ac', '1', out],
+    [
+      '-hide_banner', '-y', '-f', 'dshow', '-audio_buffer_size', '50', '-i', `audio=${device}`,
+      '-ar', '48000', '-ac', '1', out,
+      '-af', 'astats=metadata=1:reset=1:length=0.2,ametadata=print:key=lavfi.astats.Overall.Peak_level',
+      '-f', 'null', '-',
+    ],
     {stdio: ['pipe', 'ignore', 'pipe']}
   );
   recProc = proc;
   let err = '';
   let finished = false;
-  proc.stderr.on('data', (d) => (err += d));
+  proc.stderr.on('data', (d) => {
+    const s = String(d);
+    const hits = s.match(/Peak_level=(-?[\d.]+|-?inf)/gi);
+    if (hits) {
+      const v = Number(hits[hits.length - 1].split('=')[1]);
+      recLevel = Number.isFinite(v) ? v : -Infinity;
+    }
+    // The meter talks continuously, and a take can run for minutes. Keep a
+    // bounded tail of everything that is not meter chatter, so whatever
+    // explains a failed capture is still there to read at the end.
+    const rest = s
+      .split(/\r?\n/)
+      .filter((ln) => ln.trim() && !/astats|ametadata|Peak_level|^frame:\s*\d/i.test(ln))
+      .join('\n');
+    if (rest) err = (err + rest + '\n').slice(-4000);
+  });
   const finishCapture = (spawnError = null) => {
     if (finished) return;
     finished = true;
     if (recProc === proc) recProc = null;
     if (recIdx === idx) recIdx = null;
+    recLevel = null;
     const duration = fs.existsSync(out) ? ffprobeDuration(out) : 0;
     if (!spawnError && Number.isFinite(duration) && duration > 0.3) {
+      // The take that was just read is a better mic check than any probe, so
+      // let it stand in for one. A muted microphone therefore stays flagged
+      // between takes instead of going quiet again until someone asks.
+      try {
+        const peak = measureTake(out).peak;
+        micStatus = {peak: Number.isFinite(peak) ? peak : -Infinity, ok: Number.isFinite(peak) && peak > NO_SIGNAL_DBFS, device, at: Date.now()};
+      } catch {} // an unreadable take is the cleaning job's problem, not the meter's
       queueClean(L, k);
     } else {
       fs.rmSync(out, {force: true});
@@ -1096,13 +1215,17 @@ const finalize = async () => {
   if (!m) throw new Error('could not measure loudness');
   const globalDb = settings.lufs - Number(m[1]);
 
-  fs.rmSync(OUT_DIR, {recursive: true, force: true});
-  fs.mkdirSync(OUT_DIR, {recursive: true});
+  // Build the complete export away from final/. A failed ffmpeg process or a
+  // closed app therefore leaves the last good export untouched.
+  const buildOut = path.join(ROOT, '.final-building');
+  const previousOut = path.join(ROOT, '.final-previous');
+  fs.rmSync(buildOut, {recursive: true, force: true});
+  fs.mkdirSync(buildOut, {recursive: true});
   const manifest = [];
   for (let i = 0; i < lines.length; i++) {
     finalMsg = `levelling ${i + 1}/${lines.length}…`;
     const id = String(i + 1).padStart(3, '0');
-    const out = path.join(OUT_DIR, `${id}.wav`);
+    const out = path.join(buildOut, `${id}.wav`);
     await run('ffmpeg', [
       '-hide_banner', '-y',
       '-i', stage[i],
@@ -1112,7 +1235,7 @@ const finalize = async () => {
     ]);
     manifest.push({src: `${id}.wav`, part: lines[i].part, text: lines[i].text, sec: Number(ffprobeDuration(out).toFixed(3))});
   }
-  fs.writeFileSync(path.join(OUT_DIR, 'vo-manifest.json'), JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(path.join(buildOut, 'vo-manifest.json'), JSON.stringify(manifest, null, 2));
 
   // How hard the limiter had to work, read off the staged audio before it is
   // thrown away. Counting clips that merely touch the ceiling says nothing --
@@ -1131,7 +1254,7 @@ const finalize = async () => {
   // the numbers next to the audio. The flagged lines are the useful part: a
   // take that is still off after correction is one to re-record, not to EQ.
   finalMsg = 'verifying…';
-  const after = manifest.map((e) => measureTake(path.join(OUT_DIR, e.src), true));
+  const after = manifest.map((e) => measureTake(path.join(buildOut, e.src), true));
   const resid = residualsOf(after);
   const before = spreadOf(takes.map((t) => t.level));
   const now = spreadOf(after.map((t) => t.level));
@@ -1146,7 +1269,7 @@ const finalize = async () => {
   };
 
   fs.writeFileSync(
-    path.join(OUT_DIR, 'consistency.json'),
+    path.join(buildOut, 'consistency.json'),
     JSON.stringify(
       {
         target: settings.lufs,
@@ -1183,6 +1306,20 @@ const finalize = async () => {
       2
     )
   );
+
+  // Publish atomically enough for a local Windows project: the previous final
+  // set is moved aside only after the new one has been fully measured and its
+  // reports written. If the second rename fails, restore the old set.
+  fs.rmSync(previousOut, {recursive: true, force: true});
+  const hadPrevious = fs.existsSync(OUT_DIR);
+  if (hadPrevious) fs.renameSync(OUT_DIR, previousOut);
+  try {
+    fs.renameSync(buildOut, OUT_DIR);
+  } catch (error) {
+    if (hadPrevious && fs.existsSync(previousOut) && !fs.existsSync(OUT_DIR)) fs.renameSync(previousOut, OUT_DIR);
+    throw error;
+  }
+  fs.rmSync(previousOut, {recursive: true, force: true});
 
   const total = manifest.reduce((s, x) => s + x.sec, 0);
   finalMsg =
@@ -1249,17 +1386,40 @@ const scheduleShutdown = () => {
 
 // ---- HTTP ----
 const json = (res, obj, code = 200) => {
-  res.writeHead(code, {'Content-Type': 'application/json'});
+  res.writeHead(code, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
   res.end(JSON.stringify(obj));
 };
 
 const server = http.createServer((req, res) => {
+  // This app can record, overwrite selections and move audio files. Treat its
+  // HTTP surface like a privileged local control plane, even inside Electron.
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const allowedHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
+  if (!allowedHosts.has(String(req.headers.host || '').toLowerCase())) {
+    return json(res, {error: 'invalid host'}, 403);
+  }
+  if (!['GET', 'HEAD'].includes(req.method) && req.headers['x-vo-studio-token'] !== REQUEST_TOKEN) {
+    return json(res, {error: 'invalid request token'}, 403);
+  }
+  const contentLength = Number(req.headers['content-length'] || 0);
+  if (contentLength > 5 * 1024 * 1024) {
+    req.resume();
+    return json(res, {error: 'request body is too large'}, 413);
+  }
+
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const p = url.pathname;
   lastRequestAt = Date.now();
 
   if (p === '/') {
-    res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    });
     return res.end(HTML);
   }
 
@@ -1293,6 +1453,17 @@ const server = http.createServer((req, res) => {
       projects: listProjects(),
       recording: recIdx,
       recSec: recIdx != null ? (Date.now() - recStart) / 1000 : 0,
+      // -Infinity is not JSON; a level that low is "nothing at all" anyway.
+      recLevel: Number.isFinite(recLevel) ? recLevel : recLevel === null ? null : -99,
+      micStatus: micStatus && {
+        ok: micStatus.ok,
+        peak: Number.isFinite(micStatus.peak) ? micStatus.peak : micStatus.peak === null ? null : -99,
+        device: micStatus.device,
+        error: micStatus.error ?? null,
+        stale: micStatus.device !== device,
+      },
+      noSignalDb: NO_SIGNAL_DBFS,
+      micChecking,
       pending: pendingJobs,
       finalizing,
       finalMsg,
@@ -1425,8 +1596,7 @@ const server = http.createServer((req, res) => {
       if (!L) return json(res, {error: 'no such line'}, 400);
       if (recIdx === idx) return json(res, {error: 'stop the recording first'}, 409);
       const key = selKey(L);
-      fs.rmSync(rawTake(L, k), {force: true});
-      fs.rmSync(cleanTake(L, k), {force: true});
+      const trash = moveToTrash(`take-${L.takePart}-${L.nn}-${k}`, [rawTake(L, k), cleanTake(L, k)]);
       durCache.delete(`${key}:${k}`);
       const ks = takesOf(L);
       if (selected[key] === k) {
@@ -1452,10 +1622,10 @@ const server = http.createServer((req, res) => {
           const flat = toFlat(lines.filter((x) => x !== L));
           writeJsonAtomic(SCRIPT_FILE, flat);
           lines = buildLines(flat);
-          return json(res, {ok: true, left: 0, removedLine: true});
+          return json(res, {ok: true, left: 0, removedLine: true, trash});
         }
       }
-      json(res, {ok: true, left: ks.length});
+      json(res, {ok: true, left: ks.length, trash});
     });
     return;
   }
@@ -1489,9 +1659,8 @@ const server = http.createServer((req, res) => {
       if (!L) return json(res, {error: 'no such entry'}, 400);
       if (recIdx === idx) return json(res, {error: 'stop the recording first'}, 409);
       const key = selKey(L);
-      // drop the entry and everything it recorded
-      fs.rmSync(L.dir, {recursive: true, force: true});
-      fs.rmSync(L.clean, {force: true});
+      // Keep source audio recoverable even when the script entry is removed.
+      const trash = moveToTrash(`line-${L.takePart}-${L.nn}`, [L.dir, L.clean]);
       delete selected[key];
       saveSel();
       status.delete(key);
@@ -1500,7 +1669,7 @@ const server = http.createServer((req, res) => {
       const flat = toFlat(lines.filter((x) => x !== L));
       writeJsonAtomic(SCRIPT_FILE, flat);
       lines = buildLines(flat);
-      json(res, {ok: true, count: lines.length});
+      json(res, {ok: true, count: lines.length, trash});
     });
     return;
   }
@@ -1621,9 +1790,19 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       device = JSON.parse(body).device;
       saveCfg();
+      micStatus = null;
       json(res, {ok: true});
+      // A new microphone is exactly when its level is worth knowing, and the
+      // answer takes a second to get. Don't hold the response for it.
+      micCheck();
     });
     return;
+  }
+
+  if (p === '/api/miccheck' && req.method === 'POST') {
+    if (recIdx != null) return json(res, {error: 'already recording — the meter is live'}, 409);
+    if (!device) return json(res, {error: 'pick a microphone first'}, 400);
+    return micCheck().then((m) => json(res, {ok: true, micStatus: m}));
   }
 
   const mRec = p.match(/^\/api\/record\/(\d+)$/);
@@ -1644,10 +1823,12 @@ const server = http.createServer((req, res) => {
     const missing = lines.map((l, i) => (fs.existsSync(l.clean) ? null : i + 1)).filter((x) => x != null);
     if (missing.length) return json(res, {error: `missing lines: ${missing.join(', ')}`}, 400);
     if (finalizing) return json(res, {error: 'already finalizing'}, 409);
-    finalize().catch((e) => {
-      finalizing = false;
-      finalMsg = `error: ${e.message}`;
-    });
+    finalizeTask = finalize()
+      .catch((e) => {
+        finalizing = false;
+        finalMsg = `error: ${e.message}`;
+      })
+      .finally(() => { finalizeTask = null; });
     return json(res, {ok: true});
   }
 
@@ -1686,30 +1867,41 @@ const HTML = /* html */ `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta name="vo-token" content="${REQUEST_TOKEN}" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>VO Studio</title>
 <style>
-  :root { --night:#0A0B0E; --bone:#E8E2D4; --dim:rgba(232,226,212,0.55); --faint:rgba(232,226,212,0.3);
-          --line:rgba(232,226,212,0.1); --coral:#FF4F5E; --teal:#00A896; --yellow:#FFD200; color-scheme:dark; }
+  :root { --night:#0A0B0E; --panel:#101217; --bone:#E8E2D4; --dim:rgba(232,226,212,0.55); --faint:rgba(232,226,212,0.3);
+          --line:rgba(232,226,212,0.1); --coral:#FF4F5E; --teal:#00A896; --yellow:#FFD200;
+          --ease:cubic-bezier(.2,.8,.2,1); --ease-spring:cubic-bezier(.16,1,.3,1); color-scheme:dark; }
   * { box-sizing:border-box; }
+  html, body { width:100%; height:100%; overflow:hidden; }
   body { margin:0; background:var(--night); color:var(--bone);
          font-family:'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
          background-image:radial-gradient(rgba(232,226,212,0.05) 1.5px, transparent 1.5px); background-size:44px 44px; }
+  ::selection { background:rgba(0,168,150,0.35); color:var(--bone); }
   button { font:inherit; }
   .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:38px; padding:0 16px;
          border-radius:10px; border:1px solid rgba(232,226,212,0.15); background:rgba(232,226,212,0.04);
          color:var(--bone); font-size:13px; font-weight:600; cursor:pointer;
-         transition:background .15s, border-color .15s, color .15s; }
-  .btn:hover { background:rgba(232,226,212,0.1); border-color:rgba(232,226,212,0.35); }
-  .btn:active { transform:translateY(1px); }
+         transition:transform .18s var(--ease), background .18s, border-color .18s, color .18s, box-shadow .18s; }
+  .btn:hover { transform:translateY(-1px); background:rgba(232,226,212,0.1); border-color:rgba(232,226,212,0.35);
+               box-shadow:0 8px 22px rgba(0,0,0,0.18); }
+  .btn:active { transform:translateY(0) scale(.98); }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible, .chip:focus-visible, .ln:focus-visible {
+    outline:2px solid rgba(0,168,150,0.9); outline-offset:3px; }
+  .btn:disabled, button:disabled { opacity:0.35; cursor:not-allowed; transform:none; box-shadow:none; }
+  .btn:disabled:hover { background:rgba(232,226,212,0.04); border-color:rgba(232,226,212,0.15); }
   .btn.icon { width:38px; padding:0; font-size:15px; }
   .btn.gold { border-color:rgba(255,210,0,0.45); color:var(--yellow); letter-spacing:0.08em; }
   .btn.gold:hover { background:rgba(255,210,0,0.1); border-color:var(--yellow); }
   .btn.teal { border-color:rgba(0,168,150,0.5); color:var(--teal); }
   .btn.teal:hover { background:rgba(0,168,150,0.12); border-color:var(--teal); }
 
-  #app { display:flex; height:100vh; }
+  #app { display:flex; height:100vh; opacity:0; transform:scale(.995); transition:opacity .38s var(--ease), transform .38s var(--ease); }
+  body.ready #app { opacity:1; transform:none; }
   #side { width:380px; display:flex; flex-direction:column; border-right:1px solid var(--line);
-          background:rgba(255,255,255,0.012); }
+          background:rgba(16,18,23,0.88); box-shadow:18px 0 60px rgba(0,0,0,0.16); z-index:2; }
   #sidehead { padding:22px 20px 16px; border-bottom:1px solid var(--line); }
   #sidehead h1 { font-size:13px; letter-spacing:0.3em; color:var(--dim); font-weight:700; margin:0 0 14px; }
   #projbar { display:flex; gap:8px; margin-bottom:14px; }
@@ -1717,7 +1909,8 @@ const HTML = /* html */ `<!doctype html>
              background:rgba(232,226,212,0.04); border:1px solid rgba(232,226,212,0.15); cursor:pointer; }
   #projbar .btn.icon { height:34px; width:34px; }
   #progress { height:4px; border-radius:2px; background:rgba(232,226,212,0.08); overflow:hidden; }
-  #progfill { height:100%; width:0; border-radius:2px; background:var(--teal); transition:width .3s; }
+  #progfill { height:100%; width:0; border-radius:2px; background:linear-gradient(90deg, #007f73, var(--teal), #5fe0cf);
+              box-shadow:0 0 14px rgba(0,168,150,0.35); transition:width .55s var(--ease); }
   #progtext { margin-top:8px; font-size:11.5px; color:var(--faint); font-variant-numeric:tabular-nums; }
   #list { flex:1; overflow-y:auto; padding:10px; }
   #list::-webkit-scrollbar { width:8px; }
@@ -1728,9 +1921,11 @@ const HTML = /* html */ `<!doctype html>
           text-transform:uppercase; font-weight:700; cursor:default;
           display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
   .ln { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px; border-left:2px solid transparent;
-        cursor:pointer; color:var(--dim); font-size:12.5px; line-height:1.35; }
-  .ln:hover { background:rgba(232,226,212,0.05); }
-  .ln.cur { background:rgba(0,168,150,0.1); border-left-color:var(--teal); color:var(--bone); }
+        cursor:pointer; color:var(--dim); font-size:12.5px; line-height:1.35;
+        transition:transform .2s var(--ease), background .2s, border-color .2s, color .2s, opacity .2s; }
+  .ln:hover { transform:translateX(2px); background:rgba(232,226,212,0.05); }
+  .ln.cur { transform:translateX(3px); background:linear-gradient(90deg, rgba(0,168,150,0.14), rgba(0,168,150,0.055));
+            border-left-color:var(--teal); color:var(--bone); box-shadow:0 8px 24px rgba(0,0,0,0.1); }
   .ln .num { font-size:10.5px; color:var(--faint); width:20px; flex:none; text-align:right; font-variant-numeric:tabular-nums; }
   .ln .t { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .ln .tick { flex:none; font-size:11px; color:var(--teal); width:14px; text-align:right; }
@@ -1748,41 +1943,93 @@ const HTML = /* html */ `<!doctype html>
   .ln.dropafter { box-shadow:inset 0 -2px 0 var(--teal); }
   .part.dropbefore { box-shadow:inset 0 2px 0 var(--teal); }
 
-  #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; }
+  #main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:60px; position:relative; overflow:hidden; }
+  #main::before { content:''; position:absolute; width:min(72vw, 980px); aspect-ratio:1; border-radius:50%; pointer-events:none;
+    background:radial-gradient(circle, rgba(0,168,150,0.08), transparent 67%); filter:blur(10px); opacity:.55;
+    transform:translateY(-5%) scale(.9); transition:opacity .7s var(--ease), transform .9s var(--ease), background .7s; }
+  body.is-recording #main::before { background:radial-gradient(circle, rgba(255,79,94,0.13), transparent 66%);
+    opacity:1; transform:translateY(-5%) scale(1.04); }
+  #systemstate { position:absolute; top:18px; right:28px; min-width:92px; padding:7px 11px; border-radius:999px;
+    border:1px solid rgba(0,168,150,0.35); background:rgba(0,168,150,0.08); color:var(--teal);
+    font:700 10.5px/1 Consolas,monospace; letter-spacing:0.12em; text-align:center; text-transform:uppercase;
+    transition:color .3s, background .3s, border-color .3s, transform .3s var(--ease), box-shadow .3s; }
+  #systemstate::before { content:''; display:inline-block; width:6px; height:6px; margin:0 7px 1px 0; border-radius:50%;
+    background:currentColor; box-shadow:0 0 10px currentColor; }
+  #systemstate.rec { border-color:rgba(255,79,94,0.55); background:rgba(255,79,94,0.1); color:var(--coral); }
+  #systemstate.busy { border-color:rgba(255,210,0,0.45); background:rgba(255,210,0,0.08); color:var(--yellow); }
   #crumb { position:absolute; top:24px; left:40px; right:40px; font-size:12px; letter-spacing:0.18em; color:var(--dim);
            text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #crumb b { color:var(--bone); }
   #crumb .pos { color:var(--faint); }
-  #text { font-size:31px; line-height:1.6; max-width:880px; text-align:center; font-family:Georgia,'Times New Roman',serif; }
+  #readstage { position:relative; z-index:1; width:min(920px, 100%); display:flex; flex-direction:column; align-items:center; }
+  #readstage.line-next { animation:lineNext .3s var(--ease-spring); }
+  #readstage.line-prev { animation:linePrev .3s var(--ease-spring); }
+  @keyframes lineNext { from { opacity:.2; transform:translateX(16px); filter:blur(2px); } to { opacity:1; transform:none; filter:none; } }
+  @keyframes linePrev { from { opacity:.2; transform:translateX(-16px); filter:blur(2px); } to { opacity:1; transform:none; filter:none; } }
+  #text { font-size:31px; line-height:1.6; max-width:880px; text-align:center; font-family:Georgia,'Times New Roman',serif;
+          text-wrap:balance; }
   #text.label { font-family:Consolas,monospace; font-size:22px; color:var(--dim); letter-spacing:0.04em; }
   #meta { margin-top:24px; height:24px; font-size:12.5px; color:var(--dim); font-family:Consolas,monospace; }
   #meta .ok { color:var(--teal); } #meta .err { color:var(--coral); }
   #recwrap { margin-top:28px; display:flex; flex-direction:column; align-items:center; gap:10px; }
-  #recbtn { width:92px; height:92px; border-radius:50%; border:3px solid rgba(255,79,94,0.45); background:transparent;
+  #recbtn { width:92px; height:92px; border-radius:50%; border:3px solid rgba(255,79,94,0.45); background:rgba(10,11,14,0.24);
             display:flex; align-items:center; justify-content:center; cursor:pointer; padding:0;
-            transition:border-color .2s, box-shadow .2s; }
-  #recbtn:hover { border-color:var(--coral); box-shadow:0 0 30px rgba(255,79,94,0.25); }
+            position:relative; transition:transform .25s var(--ease), border-color .25s, box-shadow .25s, background .25s; }
+  #recbtn::before { content:''; position:absolute; inset:-11px; border:1px solid rgba(255,79,94,0); border-radius:50%;
+                    transform:scale(.86); transition:transform .35s var(--ease), border-color .35s, opacity .35s; }
+  #recbtn:hover { transform:scale(1.035); border-color:var(--coral); box-shadow:0 0 38px rgba(255,79,94,0.23); }
+  #recbtn:hover::before { transform:scale(1); border-color:rgba(255,79,94,.2); }
+  #recbtn:active { transform:scale(.97); }
   #recbtn .core { width:58px; height:58px; border-radius:50%; background:var(--coral); transition:all .16s ease;
                   box-shadow:0 0 22px rgba(255,79,94,0.35); }
-  #recbtn.rec { border-color:var(--coral); animation:pulse 1.4s infinite; }
+  #recbtn.rec { border-color:var(--coral); background:rgba(255,79,94,.045); animation:pulse 1.6s var(--ease) infinite; }
+  #recbtn.rec::before { border-color:rgba(255,79,94,.35); animation:ring 1.6s var(--ease) infinite; }
   #recbtn.rec .core { width:32px; height:32px; border-radius:8px; }
   @keyframes pulse { 50% { box-shadow:0 0 40px rgba(255,79,94,0.55); } }
+  @keyframes ring { 0%,100% { opacity:.35; transform:scale(.88); } 50% { opacity:1; transform:scale(1.04); } }
   #rectime { font-size:12px; color:var(--dim); font-family:Consolas,monospace; letter-spacing:0.06em; font-variant-numeric:tabular-nums; }
+  /* Input meter. Hidden until there is a level to show, so an idle studio does
+     not carry a permanently empty bar. */
+  #meter { width:150px; height:4px; border-radius:999px; background:rgba(232,226,212,0.1); overflow:hidden;
+           opacity:0; transition:opacity .2s var(--ease); }
+  #meter.on { opacity:1; }
+  #meterfill { height:100%; width:0; border-radius:999px; background:var(--teal); transition:width .1s linear, background .2s; }
+  #meter.dead #meterfill { background:var(--coral); }
+  /* The mute warning. It has to survive being ignored, so it holds its space
+     and stays until the level says otherwise. */
+  #micwarn { margin-top:14px; min-height:19px; font-size:12px; font-family:Consolas,monospace; color:var(--coral);
+             display:flex; align-items:center; justify-content:center; gap:10px; }
+  #micwarn:empty { margin-top:0; min-height:0; }
+  #micwarn .lvl { color:var(--dim); }
+  #micwarn button { font:inherit; color:var(--dim); background:none; cursor:pointer;
+                    border:1px solid rgba(232,226,212,0.2); border-radius:999px; padding:2px 10px; }
+  #micwarn button:hover { color:var(--bone); border-color:rgba(232,226,212,0.45); }
+  #micwarn button[disabled] { opacity:.5; cursor:default; }
   #takes { margin-top:20px; display:flex; gap:8px; min-height:30px; flex-wrap:wrap; justify-content:center; max-width:800px; }
   .chip { padding:5px 13px; border-radius:999px; border:1px solid rgba(232,226,212,0.18); font-size:12px;
-          color:var(--dim); cursor:pointer; font-variant-numeric:tabular-nums; transition:border-color .15s, color .15s; }
-  .chip:hover { border-color:rgba(232,226,212,0.45); color:var(--bone); }
+          color:var(--dim); cursor:pointer; font-variant-numeric:tabular-nums;
+          animation:chipIn .24s var(--ease-spring); transition:transform .18s var(--ease), border-color .18s, color .18s, background .18s; }
+  .chip:hover { transform:translateY(-1px); border-color:rgba(232,226,212,0.45); color:var(--bone); }
+  @keyframes chipIn { from { opacity:0; transform:translateY(5px) scale(.96); } }
   .chip.sel { border-color:var(--teal); color:var(--teal); background:rgba(0,168,150,0.08); }
   .chip .x { margin-left:7px; color:var(--faint); font-size:13px; }
   .chip .x:hover { color:var(--coral); }
-  #controls { margin-top:20px; display:flex; gap:10px; align-items:center; }
-  audio { height:38px; border-radius:10px; }
+  #controls { position:relative; z-index:2; margin-top:20px; display:flex; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap;
+              max-width:1040px; padding:10px; border:1px solid rgba(232,226,212,.08); border-radius:16px;
+              background:rgba(16,18,23,.6); box-shadow:0 16px 50px rgba(0,0,0,.16); backdrop-filter:blur(18px); }
+  audio { height:38px; border-radius:10px; opacity:.9; transition:opacity .2s; }
+  audio:hover { opacity:1; }
   #bg { position:absolute; bottom:20px; left:40px; font-size:12px; color:var(--faint); font-family:Consolas,monospace; }
   #hint { position:absolute; bottom:20px; right:40px; font-size:11.5px; color:var(--faint); }
   #hint kbd { background:rgba(232,226,212,0.08); border:1px solid rgba(232,226,212,0.15); border-radius:5px; padding:2px 6px; font-family:inherit; font-size:10.5px; }
 
-  #micpick, #importer, #settings { position:fixed; top:0; right:0; bottom:0; left:0; background:rgba(10,11,14,0.9); backdrop-filter:blur(10px);
-    display:none; align-items:center; justify-content:center; flex-direction:column; gap:16px; }
+  #micpick, #importer, #settings { position:fixed; top:0; right:0; bottom:0; left:0; background:rgba(10,11,14,0.84); backdrop-filter:blur(16px);
+    display:flex; align-items:center; justify-content:center; flex-direction:column; gap:16px;
+    visibility:hidden; opacity:0; pointer-events:none; transition:opacity .26s var(--ease), visibility .26s; }
+  #micpick.open, #importer.open, #settings.open { visibility:visible; opacity:1; pointer-events:auto; }
+  #micpick > *, #importer > *, #settings > * { opacity:0; transform:translateY(10px) scale(.985);
+    transition:opacity .3s var(--ease), transform .36s var(--ease-spring); }
+  #micpick.open > *, #importer.open > *, #settings.open > * { opacity:1; transform:none; }
   /* the importer leaves the sidebar visible so you can switch projects */
   #importer { left:380px; }
   #micpick { z-index:10; } #importer { z-index:9; } #settings { z-index:11; }
@@ -1806,12 +2053,15 @@ const HTML = /* html */ `<!doctype html>
 
   /* In-page dialogs. Chrome lets you permanently mute a page's native
      prompt/confirm, which used to silently disable every editing action here. */
-  #modal { position:fixed; inset:0; background:rgba(10,11,14,0.82); backdrop-filter:blur(10px);
-           display:none; align-items:center; justify-content:center; z-index:20; }
-  #modal.on { display:flex; }
+  #modal { position:fixed; inset:0; background:rgba(10,11,14,0.82); backdrop-filter:blur(12px);
+           display:flex; align-items:center; justify-content:center; z-index:20; visibility:hidden; opacity:0; pointer-events:none;
+           transition:opacity .22s var(--ease), visibility .22s; }
+  #modal.on { visibility:visible; opacity:1; pointer-events:auto; }
   #modal .mpanel { width:560px; max-width:calc(100vw - 60px); max-height:calc(100vh - 80px); overflow-y:auto;
     background:#12141a; border:1px solid rgba(232,226,212,0.14); border-radius:16px; padding:26px 28px;
-    display:flex; flex-direction:column; gap:18px; box-shadow:0 24px 70px rgba(0,0,0,0.6); }
+    display:flex; flex-direction:column; gap:18px; box-shadow:0 24px 70px rgba(0,0,0,0.6);
+    opacity:0; transform:translateY(12px) scale(.975); transition:opacity .24s var(--ease), transform .32s var(--ease-spring); }
+  #modal.on .mpanel { opacity:1; transform:none; }
   #modal h3 { margin:0; font-size:13px; letter-spacing:0.22em; color:var(--dim); font-weight:700; text-transform:uppercase; }
   #modal .mtext { font-size:14px; line-height:1.65; color:var(--bone); white-space:pre-wrap; margin:0; }
   #modal .mtext em { color:var(--dim); font-style:normal; }
@@ -1827,20 +2077,46 @@ const HTML = /* html */ `<!doctype html>
   #modal .btn.danger:hover { background:rgba(255,79,94,0.12); border-color:var(--coral); }
 
   #offline { position:fixed; inset:0; background:rgba(10,11,14,0.88); backdrop-filter:blur(10px);
-             display:none; align-items:center; justify-content:center; z-index:40; }
+             display:flex; align-items:center; justify-content:center; z-index:40; visibility:hidden; opacity:0; pointer-events:none;
+             transition:opacity .25s var(--ease), visibility .25s; }
+  #offline.on { visibility:visible; opacity:1; pointer-events:auto; }
   #offline .obox { display:flex; flex-direction:column; gap:10px; max-width:440px; text-align:center;
     background:#12141a; border:1px solid rgba(255,79,94,0.5); border-radius:16px; padding:26px 30px;
-    font-size:13.5px; line-height:1.7; color:var(--dim); }
+    font-size:13.5px; line-height:1.7; color:var(--dim); transform:translateY(10px); transition:transform .3s var(--ease-spring); }
+  #offline.on .obox { transform:none; }
   #offline b { color:var(--coral); font-size:13px; letter-spacing:0.2em; text-transform:uppercase; }
 
   #toasts { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); z-index:30;
             display:flex; flex-direction:column; gap:8px; align-items:center; pointer-events:none; }
   .toast { background:#12141a; border:1px solid rgba(232,226,212,0.16); border-radius:11px; padding:11px 18px;
            font-size:13px; color:var(--bone); box-shadow:0 12px 34px rgba(0,0,0,0.5); max-width:70vw;
-           white-space:pre-wrap; animation:rise .18s ease; }
+           white-space:pre-wrap; animation:rise .24s var(--ease-spring); }
+  .toast.out { animation:toastOut .2s var(--ease) forwards; }
   .toast.err { border-color:rgba(255,79,94,0.5); color:var(--coral); }
   .toast.ok { border-color:rgba(0,168,150,0.5); }
   @keyframes rise { from { opacity:0; transform:translateY(8px); } }
+  @keyframes toastOut { to { opacity:0; transform:translateY(-6px) scale(.98); } }
+
+  @media (max-width:1180px) {
+    #side { width:310px; }
+    #main { padding:72px 28px 60px; }
+    #text { font-size:27px; }
+    #importer { left:310px; }
+    #importer textarea { width:min(680px, calc(100vw - 370px)); }
+  }
+  @media (max-width:820px) {
+    #side { width:270px; }
+    #main { padding-left:20px; padding-right:20px; }
+    #crumb { left:24px; right:130px; }
+    #text { font-size:23px; line-height:1.5; }
+    #importer { left:270px; }
+    #hint { display:none; }
+    audio { width:230px; }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.001ms !important;
+      animation-iteration-count:1 !important; transition-duration:.001ms !important; }
+  }
 </style>
 </head>
 <body>
@@ -1916,13 +2192,18 @@ const HTML = /* html */ `<!doctype html>
   </div>
   <div id="main">
     <div id="crumb"></div>
-    <div id="text"></div>
-    <div id="meta"></div>
-    <div id="recwrap">
-      <button id="recbtn" title="record / stop"><span class="core"></span></button>
-      <div id="rectime"></div>
+    <div id="systemstate" role="status" aria-live="polite">starting</div>
+    <div id="readstage">
+      <div id="text"></div>
+      <div id="meta"></div>
+      <div id="recwrap">
+        <button id="recbtn" title="record / stop" aria-label="Start recording" aria-pressed="false"><span class="core"></span></button>
+        <div id="rectime"></div>
+        <div id="meter" aria-hidden="true"><div id="meterfill"></div></div>
+      </div>
+      <div id="micwarn" role="status" aria-live="polite"></div>
+      <div id="takes"></div>
     </div>
-    <div id="takes"></div>
     <div id="controls">
       <audio id="player" controls></audio>
       <button class="btn icon" id="prev" title="previous line">←</button>
@@ -1939,9 +2220,23 @@ const HTML = /* html */ `<!doctype html>
   </div>
 </div>
 <script>
-let S = null, cur = 0, curInit = false, lastFP = '';
+let S = null, cur = 0, curInit = false, lastFP = '', recBusy = false, finalizeBusy = false;
+let lastRenderedLine = -1, lastTakesHtml = '', lastRenderError = '';
 const $ = (id) => document.getElementById(id);
-const api = (p, opt) => fetch(p, opt).then(r => r.json());
+const TOKEN = document.querySelector('meta[name="vo-token"]').content;
+const api = async (p, opt) => {
+  const options = Object.assign({}, opt || {});
+  const method = String(options.method || 'GET').toUpperCase();
+  options.headers = Object.assign({}, options.headers || {}, {'X-VO-Studio-Token': TOKEN});
+  if (!['GET', 'HEAD'].includes(method) && !options.headers['Content-Type']) options.headers['Content-Type'] = 'application/json';
+  const response = await fetch(p, options);
+  const raw = await response.text();
+  let payload;
+  try { payload = raw ? JSON.parse(raw) : {}; }
+  catch { payload = {error: 'The studio returned an unreadable response.'}; }
+  if (!response.ok && !payload.error) payload.error = 'Request failed (' + response.status + ').';
+  return payload;
+};
 
 let importOpen = false;
 
@@ -1974,7 +2269,9 @@ function closeModal(value) {
   // nothing was watching: the dialog closed, its promise never settled, and
   // every ask() caller simply stopped at its await.
   done(value);
-  $('mbody').innerHTML = '';
+  // Let the old content remain during the short closing transition. If another
+  // dialog opens immediately, do not clear the new one underneath it.
+  setTimeout(() => { if (!modalOpen()) $('mbody').innerHTML = ''; }, 240);
 }
 
 // fields: [{key, label, value, type:'text'|'textarea'|'select', options:[...]}]
@@ -2043,11 +2340,20 @@ function toast(message, kind) {
   el.className = 'toast' + (kind ? ' ' + kind : '');
   el.textContent = message;
   $('toasts').appendChild(el);
-  setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3200);
+  setTimeout(() => {
+    el.classList.add('out');
+    el.addEventListener('animationend', () => el.remove(), {once:true});
+  }, kind === 'err' ? 6000 : 3200);
+}
+
+function setOverlay(id, show) {
+  const el = $(id);
+  el.classList.toggle('open', Boolean(show));
+  el.setAttribute('aria-hidden', show ? 'false' : 'true');
 }
 
 function setImporter(show, dismissible) {
-  $('importer').style.display = show ? 'flex' : 'none';
+  setOverlay('importer', show);
   $('skipbtn').style.display = dismissible ? 'none' : '';
   $('importclose').style.display = dismissible ? '' : 'none';
 }
@@ -2061,13 +2367,14 @@ let offline = false;
 function setOffline(down) {
   if (down === offline) return;
   offline = down;
-  $('offline').style.display = down ? 'flex' : 'none';
+  $('offline').classList.toggle('on', down);
 }
 
 async function tick() {
   try {
     S = await api('/api/state');
     setOffline(false);
+    document.body.classList.add('ready');
   } catch {
     // Say so. Freezing in place while quietly swallowing the error makes a
     // stopped server look like a broken feature.
@@ -2077,10 +2384,19 @@ async function tick() {
   renderProjects();
   if (!S.lines.length) { renderList(); setImporter(true, false); return; }
   if (!importOpen) setImporter(false, true);
-  if (!S.device) { if ($('micpick').style.display !== 'flex') showMics(); return; }
+  if (!S.device) { if (!$('micpick').classList.contains('open')) showMics(); return; }
   if (!curInit) { const f = S.lines.findIndex(l => !l.has); cur = f === -1 ? 0 : f; curInit = true; }
   if (cur >= S.lines.length) cur = S.lines.length - 1;
-  render();
+  // Drawing runs on every poll and on every button. A throw in the middle of it
+  // used to escape as an unhandled rejection: one red toast, and from then on
+  // half the interface — chips, player, button states — silently stopped
+  // updating, which reads as a dead app rather than a bad draw. Catch it, say
+  // it once, and let the next poll try again.
+  try { render(); }
+  catch (e) {
+    const msg = 'Display error: ' + (e && e.message ? e.message : e);
+    if (msg !== lastRenderError) { lastRenderError = msg; toast(msg, 'err'); }
+  }
 }
 
 function renderProjects() {
@@ -2102,7 +2418,9 @@ function renderList() {
         ' ondragover="dragOverGap(event,' + i + ')" ondrop="dropRow(event)">' + esc(l.part) + '</div>';
       lastPart = l.part;
     }
-    html += '<div class="ln' + (i === cur ? ' cur' : '') + '" id="ln' + i + '" draggable="true"' +
+    // Current-line styling is applied below instead of being baked into this
+    // string. That keeps simple navigation from rebuilding hundreds of rows.
+    html += '<div class="ln" id="ln' + i + '" draggable="true"' +
       ' onclick="goTo(' + i + ')" ondblclick="renameLine(event,' + i + ')"' +
       ' ondragstart="dragStart(event,' + i + ')" ondragover="dragOverRow(event,' + i + ')"' +
       ' ondrop="dropRow(event)" ondragend="dragEnd()"' +
@@ -2119,19 +2437,24 @@ function renderList() {
   // scroll position each time, which made a long script impossible to browse,
   // so only touch the DOM when something actually changed and put the scroll
   // back where the reader left it.
-  if (html !== lastListHtml) {
+  const rebuilt = html !== lastListHtml;
+  if (rebuilt) {
     const keep = box.scrollTop;
     box.innerHTML = html;
     lastListHtml = html;
     box.scrollTop = keep;
   }
-  if (cur !== lastCurShown) {
+  const curChanged = cur !== lastCurShown;
+  if (rebuilt || curChanged) {
+    const old = $('ln' + lastCurShown);
+    if (old) old.classList.remove('cur');
     lastCurShown = cur;
     const row = $('ln' + cur);
+    if (row) row.classList.add('cur');
     // centred, not 'nearest': the line you are reading belongs in the middle of
     // its neighbours, rather than flush against the top or bottom edge with no
     // sense of what comes next.
-    if (row) row.scrollIntoView({block: 'center'});
+    if (row && curChanged) row.scrollIntoView({block: 'center', behavior: rebuilt ? 'auto' : 'smooth'});
   }
 }
 
@@ -2313,18 +2636,69 @@ async function addScene() {
 }
 
 function showMics() {
-  const box = $('micpick'); box.style.display = 'flex';
+  const box = $('micpick'); setOverlay('micpick', true);
   while (box.children.length > 1) box.removeChild(box.lastChild);
   (S.mics || []).forEach(m => {
     const b = document.createElement('button'); b.className = 'btn'; b.textContent = m;
-    b.onclick = async () => { await api('/api/device', {method:'POST', body: JSON.stringify({device: m})}); box.style.display='none'; tick(); };
+    b.onclick = async () => { await api('/api/device', {method:'POST', body: JSON.stringify({device: m})}); setOverlay('micpick', false); tick(); };
     box.appendChild(b);
   });
 }
 
+// The input level, and what it means. A microphone muted on the device is
+// invisible everywhere else — Windows reports it live, the recorder writes a
+// file of the right length — so this is the only place the studio can say so.
+// Shown live while recording, and carried between takes by the last check.
+function renderMic(rec) {
+  const floor = typeof S.noSignalDb === 'number' ? S.noSignalDb : -80;
+  const lvl = typeof S.recLevel === 'number' ? S.recLevel : null;
+  const meter = $('meter');
+  meter.classList.toggle('on', rec && lvl !== null);
+  if (rec && lvl !== null) {
+    // -60 dBFS to 0 across the bar: a read sits near the top, room tone near
+    // the bottom, and a muted microphone pins it flat at zero width.
+    const frac = Math.max(0, Math.min(1, (lvl + 60) / 60));
+    $('meterfill').style.width = (frac * 100).toFixed(1) + '%';
+    meter.classList.toggle('dead', lvl <= floor);
+  }
+  const warn = $('micwarn');
+  let html = '';
+  if (rec) {
+    // Only after the capture has had a moment to start, or every take opens
+    // with a false alarm while ffmpeg is still spinning the device up.
+    if (lvl !== null && lvl <= floor && S.recSec > 1.2)
+      html = 'NO SIGNAL — ' + esc(S.device || 'the microphone') + ' is muted or unplugged. ' +
+             '<span class="lvl">nothing is being recorded</span>';
+  } else if (S.micStatus && S.micStatus.error) {
+    html = 'Could not open the microphone: <span class="lvl">' + esc(S.micStatus.error) + '</span>' +
+           ' <button onclick="recheckMic()"' + (S.micChecking ? ' disabled' : '') + '>check again</button>';
+  } else if (S.micStatus && S.micStatus.ok === false) {
+    html = 'Microphone is silent — check the mute button on ' + esc(S.micStatus.device || 'it') + '. ' +
+           '<span class="lvl">peak ' + Number(S.micStatus.peak).toFixed(0) + ' dBFS</span>' +
+           ' <button onclick="recheckMic()"' + (S.micChecking ? ' disabled' : '') + '>check again</button>';
+  }
+  if (warn.dataset.sig !== html) { warn.innerHTML = html; warn.dataset.sig = html; }
+}
+
+window.recheckMic = async () => {
+  const r = await api('/api/miccheck', {method: 'POST'});
+  if (r.error) { toast(r.error, 'err'); return; }
+  await tick();
+  if (r.micStatus && r.micStatus.ok) toast('Microphone is live (peak ' + r.micStatus.peak.toFixed(0) + ' dBFS).', 'ok');
+};
+
 function render() {
   if (!S.lines.length) return;
   const L = S.lines[cur];
+  if (cur !== lastRenderedLine) {
+    const stage = $('readstage');
+    const direction = lastRenderedLine < 0 || cur > lastRenderedLine ? 'line-next' : 'line-prev';
+    stage.classList.remove('line-next', 'line-prev');
+    // Restart the short entrance animation even when someone navigates quickly.
+    void stage.offsetWidth;
+    if (lastRenderedLine >= 0) stage.classList.add(direction);
+    lastRenderedLine = cur;
+  }
   const done = S.lines.filter(l => l.has).length;
   // in-scene position: which entry within the current scene
   const sceneLines = S.lines.filter(l => l.part === L.part);
@@ -2336,7 +2710,10 @@ function render() {
   $('text').className = L.auto ? 'label' : '';
   const rec = S.recording === cur;
   $('recbtn').className = rec ? 'rec' : '';
+  $('recbtn').setAttribute('aria-pressed', rec ? 'true' : 'false');
+  $('recbtn').setAttribute('aria-label', rec ? 'Stop recording' : 'Start recording');
   $('rectime').textContent = rec ? S.recSec.toFixed(1) + ' s' : (L.has ? 'recorded, press to retake' : 'press to record');
+  renderMic(rec);
   $('progfill').style.width = (done / S.lines.length * 100) + '%';
   const anyAuto = S.lines.some(l => l.auto);
   $('progtext').textContent = done + ' of ' + S.lines.length + (anyAuto ? ' recorded' : ' lines recorded');
@@ -2348,25 +2725,61 @@ function render() {
     // drifted off the microphone, which is worth knowing while you can retake it
     var lift = L.info && typeof L.info.lift === 'number' && Math.abs(L.info.lift) >= 1
       ? ' · lift ' + (L.info.lift > 0 ? '+' : '') + L.info.lift.toFixed(1) + ' dB' : '';
-    meta = '<span class="ok">✓ clean' + (L.info ? ' · ' + L.info.sec.toFixed(2) + ' s · peak ' + L.info.peak + ' dB' + lift : '') + '</span>';
+    // A measurement that could not be made comes across as null, never as a
+    // number. Reading it as one throws here, and the throw takes the rest of
+    // render() with it — the take chips, the player reload and the button
+    // states all sit at whatever they said last, so the studio looks frozen
+    // rather than wrong. Print what is known and leave out what is not.
+    var secTxt = L.info && typeof L.info.sec === 'number' ? ' · ' + L.info.sec.toFixed(2) + ' s' : '';
+    var peakTxt = L.info && L.info.peak != null && L.info.peak !== '-Infinity' ? ' · peak ' + L.info.peak + ' dB' : '';
+    meta = '<span class="ok">✓ clean' + (L.info ? secTxt + peakTxt + lift : '') + '</span>';
   }
   else meta = 'no take yet';
   $('meta').innerHTML = meta;
   // one chip per take, newest last; the selected one is what finalize uses
-  $('takes').innerHTML = (L.takes || []).map(t =>
+  // A take with no cleaned file is either still in the queue or it failed. The
+  // line's status says which; without it a failed take sits there claiming to
+  // be cleaning for the rest of the session.
+  const failed = Boolean(L.st && L.st.indexOf('error') === 0);
+  const takesHtml = (L.takes || []).map(t =>
     '<span class="chip' + (t.k === L.sel ? ' sel' : '') + '" onclick="selTake(' + t.k + ')" title="click to listen and select">take ' + t.k +
-    (t.sec != null ? ' · ' + t.sec.toFixed(1) + ' s' : t.clean ? '' : ' · cleaning…') +
+    (t.sec != null ? ' · ' + t.sec.toFixed(1) + ' s' : t.clean ? '' : failed ? ' · failed' : ' · cleaning…') +
     '<span class="x" onclick="delTake(event,' + t.k + ')" title="delete this take">×</span></span>').join('');
+  if (takesHtml !== lastTakesHtml) { $('takes').innerHTML = takesHtml; lastTakesHtml = takesHtml; }
   // reload the player when a new take lands or the selection changes
   const fp = cur + '|' + (L.sel ?? '') + '|' + (L.takes || []).map(t => t.k + (t.clean ? 'c' : '')).join(',');
   if (fp !== lastFP) { lastFP = fp; loadAudio(); }
   $('bg').textContent = [S.pending ? S.pending + ' take(s) cleaning in background' : '', S.finalMsg || ''].filter(Boolean).join('   |   ');
+
+  const recording = S.recording != null;
+  const locked = recording || S.finalizing || finalizeBusy;
+  document.body.classList.toggle('is-recording', recording);
+  document.body.classList.toggle('is-busy', Boolean(!recording && (S.finalizing || finalizeBusy || S.pending)));
+  const state = $('systemstate');
+  if (recording) { state.textContent = 'recording ' + S.recSec.toFixed(1) + 's'; state.className = 'rec'; }
+  else if (S.finalizing || finalizeBusy) { state.textContent = 'finalizing'; state.className = 'busy'; }
+  else if (S.pending) { state.textContent = 'cleaning ' + S.pending; state.className = 'busy'; }
+  else { state.textContent = 'ready'; state.className = ''; }
+
+  $('recbtn').disabled = Boolean(S.finalizing || finalizeBusy || recBusy || !S.device);
+  $('prev').disabled = locked || cur <= 0;
+  $('next').disabled = locked || cur >= S.lines.length - 1;
+  ['addline','addscene','importopen','micbtn','settingsbtn','projopen','projnew'].forEach(id => { $(id).disabled = locked; });
+  $('projsel').disabled = locked;
+  $('finalize').disabled = locked || recBusy || S.pending > 0 || done !== S.lines.length;
+  $('finalize').title = done !== S.lines.length
+    ? 'Record every line before finalizing.'
+    : S.pending > 0 ? 'Wait for background cleaning to finish.'
+    : 'Normalize and publish the selected take of every line.';
   renderList();
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
-window.goTo = (i) => { cur = i; render(); loadAudio(); };
+window.goTo = (i) => {
+  if (S && (S.recording != null || S.finalizing)) return;
+  cur = i; render(); loadAudio();
+};
 
 window.renameLine = async (e, i) => {
   e.stopPropagation();
@@ -2385,11 +2798,12 @@ window.delLine = async (e, i) => {
   const L = S.lines[i];
   const rec = (L.takes || []).length;
   const go = await confirmBox('Delete entry',
-    '"' + L.text + '"' + (rec ? '\\n\\nIts ' + rec + ' recording(s) are deleted too.' : '') + '\\n\\nThis cannot be undone.',
+    '"' + L.text + '"' + (rec ? '\\n\\nIts ' + rec + ' recording(s) move with it.' : '') + '\\n\\nThe audio will be kept in this project\\'s .trash folder.',
     'delete', true);
   if (!go) return;
   const r = await api('/api/delline', {method:'POST', body: JSON.stringify({idx: i})});
   if (r.error) { toast(r.error, 'err'); return; }
+  if (r.trash) toast('Entry moved to project trash.', 'ok');
   if (cur >= r.count) cur = Math.max(0, r.count - 1);
   lastFP = '';
   tick();
@@ -2406,10 +2820,11 @@ window.selTake = async (k) => {
 
 window.delTake = async (e, k) => {
   e.stopPropagation();
-  const go = await confirmBox('Delete take', 'Take ' + k + ' and its raw recording are removed.', 'delete', true);
+  const go = await confirmBox('Delete take', 'Take ' + k + ' and its raw recording will move to this project\\'s .trash folder.', 'delete', true);
   if (!go) return;
   const r = await api('/api/deltake', {method:'POST', body: JSON.stringify({idx: cur, k})});
   if (r.error) { toast(r.error, 'err'); return; }
+  if (r.trash) toast('Take moved to project trash.', 'ok');
   if (r.removedLine) cur = Math.max(0, cur - 1);
   lastFP = '';
   tick();
@@ -2421,26 +2836,33 @@ function loadAudio() {
 }
 
 async function toggleRec() {
-  if (!S) return;
-  if (S.recording != null) {
-    // scripted lines move on after their first take; scene recordings stay
-    // put so the fresh take can be auditioned
-    const L = S.lines[cur];
-    const advance = !L.auto && (L.takes || []).length <= 1;
-    const stopped = await api('/api/stop', {method:'POST'});
-    if (stopped.error) { toast(stopped.error, 'err'); await tick(); return; }
-    setTimeout(async () => {
+  if (!S || recBusy || S.finalizing || finalizeBusy) return;
+  recBusy = true;
+  render();
+  try {
+    if (S.recording != null) {
+      // scripted lines move on after their first take; scene recordings stay
+      // put so the fresh take can be auditioned
+      const L = S.lines[cur];
+      const advance = !L.auto && (L.takes || []).length <= 1;
+      const stopped = await api('/api/stop', {method:'POST'});
+      if (stopped.error) { toast(stopped.error, 'err'); return; }
+      await new Promise(resolve => setTimeout(resolve, 500));
       await tick();
       if (advance && cur < S.lines.length - 1 && S.recording == null) { cur++; render(); loadAudio(); }
-    }, 600);
+    } else {
+      // Prevent playback from leaking into a new microphone take.
+      $('player').pause();
+      const started = await api('/api/record/' + cur, {method:'POST'});
+      if (started.error) { toast(started.error, 'err'); return; }
+      await tick();
+    }
+  } catch (error) {
+    toast('Recording action failed: ' + error.message, 'err');
+  } finally {
+    recBusy = false;
+    await tick();
   }
-  else {
-    // Retakes are versions of this same line. New narration is only created by
-    // the explicit + line control, never as a side effect of pressing Record.
-    const started = await api('/api/record/' + cur, {method:'POST'});
-    if (started.error) { toast(started.error, 'err'); await tick(); return; }
-  }
-  tick();
 }
 
 function updSettingsLabels() {
@@ -2460,7 +2882,7 @@ function openSettings() {
   $('s_presence').value = st.presence; $('s_comp').checked = st.compress; $('s_lufs').value = st.lufs;
   $('s_level').value = st.level; $('s_tone').value = st.tone;
   updSettingsLabels();
-  $('settings').style.display = 'flex';
+  setOverlay('settings', true);
 }
 
 async function saveSettings(reclean) {
@@ -2475,7 +2897,7 @@ async function saveSettings(reclean) {
     const q = await api('/api/reclean', {method:'POST'});
     if (q.error) toast(q.error, 'err');
   }
-  $('settings').style.display = 'none';
+  setOverlay('settings', false);
   tick();
 }
 
@@ -2488,7 +2910,7 @@ $('micbtn').onclick = async () => {
 };
 $('ssave').onclick = () => saveSettings(false);
 $('sreclean').onclick = () => saveSettings(true);
-$('sclose').onclick = () => { $('settings').style.display = 'none'; };
+$('sclose').onclick = () => { setOverlay('settings', false); };
 $('importbtn').onclick = () => doImport($('scripttext').value);
 $('skipbtn').onclick = () => addScene();
 $('addline').onclick = addLineHere;
@@ -2509,7 +2931,7 @@ document.addEventListener('drop', (e) => {
 async function switchProject(name, create) {
   const r = await api('/api/project', {method:'POST', body: JSON.stringify({name, create: !!create})});
   if (r.error) { toast(r.error, 'err'); tick(); return; }
-  cur = 0; curInit = false; lastFP = ''; lastCurShown = -1; importOpen = false;
+  cur = 0; curInit = false; lastFP = ''; lastCurShown = -1; lastRenderedLine = -1; lastTakesHtml = ''; importOpen = false;
   await tick();
   return r;
 }
@@ -2566,6 +2988,7 @@ $('recbtn').onclick = toggleRec;
 $('prev').onclick = () => { cur = Math.max(0, cur - 1); render(); loadAudio(); };
 $('next').onclick = () => { cur = Math.min(S.lines.length - 1, cur + 1); render(); loadAudio(); };
 $('finalize').onclick = async () => {
+  if (finalizeBusy || S.finalizing || S.pending) return;
   const done = S.lines.filter(l => l.has).length;
   const go = await confirmBox('Finalize',
     'The selected take of every line is normalized to one loudness (' + S.settings.lufs +
@@ -2573,15 +2996,27 @@ $('finalize').onclick = async () => {
     done + ' of ' + S.lines.length + ' lines are recorded.',
     'finalize');
   if (!go) return;
-  const r = await api('/api/finalize', {method:'POST'});
-  if (r.error) toast(r.error, 'err');
+  finalizeBusy = true;
+  render();
+  try {
+    const r = await api('/api/finalize', {method:'POST'});
+    if (r.error) toast(r.error, 'err');
+    await tick();
+  } catch (error) {
+    toast('Could not start finalization: ' + error.message, 'err');
+  } finally {
+    finalizeBusy = false;
+    if (S) render();
+  }
 };
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || !S || !S.lines.length) return;
-  if (modalOpen() || $('settings').style.display === 'flex') return;
+  if (modalOpen() || $('settings').classList.contains('open')) return;
+  if (e.repeat) { if (e.code === 'Space') e.preventDefault(); return; }
   // alt + up/down walks the current entry through the script one step at a time
   if (e.altKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
     e.preventDefault();
+    if (S.recording != null || S.finalizing) return;
     const up = e.code === 'ArrowUp';
     if (up ? cur > 0 : cur < S.lines.length - 1) moveLine(cur, up ? cur - 1 : cur + 2);
     return;
@@ -2633,7 +3068,7 @@ fs.rmSync(TMP_DIR, {recursive: true, force: true});
 // 4322, 4323, ... and allowed several stale processes to overwrite the same
 // script.json. A busy port now means "use the already-open studio".
 const boot = (port) => {
-  const url = `http://localhost:${port}`;
+  const url = `http://127.0.0.1:${port}`;
   server.once('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       console.error(`VO Studio is already running at ${url}. A second instance was not started.`);
@@ -2646,7 +3081,7 @@ const boot = (port) => {
     console.error(e.message);
     process.exitCode = 1;
   });
-  server.listen(port, () => {
+  server.listen(port, '127.0.0.1', () => {
     console.log(`VO Studio ${APP_VERSION} → ${url}`);
     if (lines.length) console.log(`script: ${SCRIPT_FILE} (${lines.length} lines)`);
     else console.log('no script.json yet, paste or drop your script in the browser window');
@@ -2654,6 +3089,15 @@ const boot = (port) => {
     if (!process.argv.includes('--no-open')) {
       spawn(process.platform === 'win32' ? 'cmd' : 'open', process.platform === 'win32' ? ['/c', 'start', '', url] : [url], {stdio: 'ignore', detached: true});
     }
+    // Answer "is the microphone actually live" before the first take rather
+    // than after it. Only the instance that actually took the port does this —
+    // a refused second copy must not reach for the device. Nothing waits on it.
+    micCheck().then((m) => {
+      if (!m) return;
+      if (m.error) console.log(`microphone check: could not open ${device} — ${m.error}`);
+      else if (m.ok === false) console.log(`microphone check: NO SIGNAL (peak ${m.peak.toFixed(1)} dBFS) — ${device} is muted or unplugged`);
+      else console.log(`microphone check: ok (peak ${m.peak.toFixed(1)} dBFS)`);
+    });
   });
 };
 const main = async () => {
@@ -2678,4 +3122,19 @@ const main = async () => {
   console.log(`project: ${active}`);
   boot(PORT);
 };
+
+// Used by the desktop shell. Browser mode still uses the EventSource liveness
+// logic above. The short delay lets ffmpeg's recorder close event enqueue its
+// final cleaning job before queueTail is observed.
+export const shutdownStudio = async () => {
+  if (recIdx != null) stopRec();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await queueTail;
+  if (finalizeTask) await finalizeTask;
+  for (const client of clients) client.end();
+  clients.clear();
+  if (!server.listening) return;
+  await new Promise((resolve) => server.close(resolve));
+};
+
 main();

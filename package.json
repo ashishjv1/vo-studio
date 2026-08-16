@@ -1,0 +1,46 @@
+{
+  "name": "vo-studio-desktop",
+  "version": "2.3.0",
+  "private": true,
+  "type": "module",
+  "description": "A local, project-based voiceover recording studio for Windows.",
+  "main": "desktop-main.mjs",
+  "scripts": {
+    "desktop": "electron .",
+    "desktop:pack": "electron-builder --win portable --x64"
+  },
+  "devDependencies": {
+    "electron": "43.4.0",
+    "electron-builder": "26.15.3"
+  },
+  "build": {
+    "appId": "local.vostudio.desktop",
+    "productName": "VO Studio",
+    "asar": true,
+    "files": [
+      "desktop-main.mjs",
+      "vo-studio.mjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "deep-filter.exe",
+        "to": "deep-filter.exe"
+      }
+    ],
+    "directories": {
+      "output": "desktop-dist"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "VO-Studio-${version}-portable.${ext}"
+    }
+  }
+}
